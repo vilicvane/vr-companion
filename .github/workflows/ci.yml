@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'README.zh-CN.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, Test & Clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: check
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run unit tests
+        run: cargo test --all-targets --locked
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: check
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            expected_machine: '0x8664'
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+            expected_machine: '0xAA64'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.arch }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify PE architecture and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = "target/${{ matrix.target }}/release/vr-companion.exe"
+          $outDir = "dist"
+          $outName = "vr-companion-windows-${{ matrix.arch }}.exe"
+          $dst = Join-Path $outDir $outName
+
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item $src $dst
+
+          $bytes = [System.IO.File]::ReadAllBytes($dst)
+          $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          $machineHex = ('0x{0:X4}' -f $machine)
+          Write-Host "$outName size=$($bytes.Length) bytes PE_MACHINE=$machineHex"
+          if ($machineHex -ne '${{ matrix.expected_machine }}') {
+            throw "Unexpected PE machine: got $machineHex, expected ${{ matrix.expected_machine }}"
+          }
+
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $dst).Hash.ToLowerInvariant()
+          "$hash  $outName" | Set-Content -Path "$dst.sha256" -Encoding ascii
+          Write-Host "SHA256=$hash"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vr-companion-windows-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error

@@ -1,0 +1,57 @@
+[package]
+name = "vr-companion"
+version = "0.1.0"
+edition = "2024"
+authors = ["Vilic Vane <id@wsh.earth>"]
+description = "Lightweight Windows tray utility for Surface/2-in-1 + VR/AR display glasses: auto-disable touchscreen when the internal panel is off and cast live-tracked screen QR codes to the internal screen."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/vilicvane/vr-companion"
+homepage = "https://github.com/vilicvane/vr-companion"
+keywords = ["windows", "vr", "ar", "surface", "qr"]
+categories = ["os::windows-apis"]
+
+[dependencies]
+anyhow = "1"
+qrcode = { version = "0.15", default-features = false }
+rqrr = "0.11"
+rxing = { version = "0.9", default-features = false, features = ["qrcode", "decoders", "multi_barcode_readers", "encoding_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+tauri-winres = "0.3"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_TaskScheduler",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
