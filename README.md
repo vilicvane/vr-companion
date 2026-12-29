@@ -112,4 +112,4 @@ cargo build --release --locked --target aarch64-pc-windows-msvc
 
 ## License
 
-MIT © [Vilic Vane](LICENSE)
+MIT © [vilicvane](LICENSE)

@@ -2,7 +2,7 @@
 name = "vr-companion"
 version = "0.1.0"
 edition = "2024"
-authors = ["Vilic Vane <id@wsh.earth>"]
+authors = ["vilicvane <id@wsh.earth>"]
 description = "Lightweight Windows tray utility for touchscreen laptops / 2-in-1s paired with VR/AR display glasses: auto-disable touchscreen when the internal panel is off and cast live-tracked screen codes to the internal screen."
 license = "MIT"
 readme = "README.md"
