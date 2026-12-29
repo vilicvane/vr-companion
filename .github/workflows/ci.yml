@@ -5,19 +5,19 @@ on:
     branches:
       - main
     paths-ignore:
-      - 'README.md'
-      - 'README.zh-CN.md'
+      - 'README*.md'
+      - 'docs/**'
       - 'LICENSE'
   pull_request:
     paths-ignore:
-      - 'README.md'
-      - 'README.zh-CN.md'
+      - 'README*.md'
+      - 'docs/**'
       - 'LICENSE'
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -46,8 +46,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-  build:
-    name: Build (${{ matrix.arch }})
+  build-pr:
+    name: Build PR (${{ matrix.arch }})
+    if: github.event_name == 'pull_request'
     needs: check
     runs-on: windows-latest
     strategy:
@@ -74,33 +75,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Verify PE architecture and package
+      - name: Verify PE architecture
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $src = "target/${{ matrix.target }}/release/vr-companion.exe"
-          $outDir = "dist"
-          $outName = "vr-companion-windows-${{ matrix.arch }}.exe"
-          $dst = Join-Path $outDir $outName
-
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          Copy-Item $src $dst
-
-          $bytes = [System.IO.File]::ReadAllBytes($dst)
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $src))
           $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
           $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
           $machineHex = ('0x{0:X4}' -f $machine)
-          Write-Host "$outName size=$($bytes.Length) bytes PE_MACHINE=$machineHex"
+          Write-Host "${{ matrix.arch }} size=$($bytes.Length) bytes PE_MACHINE=$machineHex"
           if ($machineHex -ne '${{ matrix.expected_machine }}') {
             throw "Unexpected PE machine: got $machineHex, expected ${{ matrix.expected_machine }}"
           }
-
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $dst).Hash.ToLowerInvariant()
-          "$hash  $outName" | Set-Content -Path "$dst.sha256" -Encoding ascii
-          Write-Host "SHA256=$hash"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vr-companion-windows-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error

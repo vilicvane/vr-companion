@@ -1,17 +1,27 @@
-name: Release
+name: Release Build
 
 on:
   push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README*.md'
+      - 'docs/**'
+      - 'LICENSE'
     tags:
       - 'v*'
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    name: Verify before release
+    name: Verify (fmt, test & clippy)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,24 +32,30 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-verify
+          key: check
 
-      - run: cargo fmt --all --check
-      - run: cargo test --all-targets --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run unit tests
+        run: cargo test --all-targets --locked
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   build:
-    name: Build (${{ matrix.arch }})
-    needs: verify
+    name: Build (${{ matrix.label }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - arch: x64
+          - label: Windows x64
+            slug: windows-x64
             target: x86_64-pc-windows-msvc
             expected_machine: '0x8664'
-          - arch: arm64
+          - label: Windows ARM64
+            slug: windows-arm64
             target: aarch64-pc-windows-msvc
             expected_machine: '0xAA64'
     steps:
@@ -51,24 +67,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-build-${{ matrix.arch }}
+          key: build-${{ matrix.slug }}
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Verify PE architecture and stage artifact
+      - name: Verify PE architecture and collect assets
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $src = "target/${{ matrix.target }}/release/vr-companion.exe"
-          $outDir = "dist"
-          $outName = "vr-companion-windows-${{ matrix.arch }}.exe"
+          $outDir = "release-assets"
+          $outName = "vr-companion-${{ matrix.slug }}.exe"
           $dst = Join-Path $outDir $outName
 
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           Copy-Item $src $dst
 
-          $bytes = [System.IO.File]::ReadAllBytes($dst)
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $dst))
           $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
           $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
           $machineHex = ('0x{0:X4}' -f $machine)
@@ -77,37 +93,83 @@ jobs:
             throw "Unexpected PE machine: got $machineHex, expected ${{ matrix.expected_machine }}"
           }
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.arch }}
-          path: dist/vr-companion-windows-${{ matrix.arch }}.exe
+          name: assets-${{ matrix.slug }}
+          path: release-assets/*
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          pattern: release-*
+          fetch-depth: 0
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: assets-*
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate checksums
         working-directory: release-assets
         run: |
           sha256sum vr-companion-windows-*.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: |
-            release-assets/vr-companion-windows-*.exe
-            release-assets/SHA256SUMS.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-assets/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release assets found" >&2
+            exit 1
+          fi
+          ls -lh release-assets
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "${files[@]}" --clobber
+            else
+              gh release create "$TAG" "${files[@]}" \
+                --draft \
+                --title "VR Companion ${TAG}" \
+                --generate-notes
+            fi
+          else
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
+            BUILT_AT="$(date -u '+%Y-%m-%d %H:%M UTC')"
+            NOTES="$(printf 'Rolling build from `main` (`%s`: %s).\n\nBuilt at %s.\n\n- **Windows x64**: `vr-companion-windows-x64.exe`\n- **Windows ARM64**: `vr-companion-windows-arm64.exe` (e.g. Surface Pro 11)\n- **Checksums**: `SHA256SUMS.txt`\n' "$SHORT_SHA" "$COMMIT_MSG" "$BUILT_AT")"
+
+            git tag -f latest "${GITHUB_SHA}"
+            git push -f origin refs/tags/latest
+
+            if gh release view latest >/dev/null 2>&1; then
+              while IFS= read -r existing_asset; do
+                [ -n "$existing_asset" ] && gh release delete-asset latest "$existing_asset" -y
+              done < <(gh release view latest --json assets --jq '.assets[].name')
+
+              gh release upload latest "${files[@]}" --clobber
+              gh release edit latest \
+                --title "VR Companion (latest)" \
+                --notes "$NOTES" \
+                --latest
+            else
+              gh release create latest "${files[@]}" \
+                --title "VR Companion (latest)" \
+                --notes "$NOTES" \
+                --latest
+            fi
+          fi
