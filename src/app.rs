@@ -17,9 +17,9 @@ use crate::{
     logging::data_dir,
     overlay::{
         CastingBadge, CastingFrame, SelectingOverlay, ToastBanner, WM_APP_OVERLAY_CANCELLED,
-        WM_APP_QR_SELECTED, WM_APP_STOP_CAST,
+        WM_APP_QR_SELECTED, WM_APP_STOP_CAST, allow_window_capture,
     },
-    qr::{DetectedQr, detect_qr_codes, encode_qr},
+    qr::{DetectedQr, TrackHint, detect_qr_codes, detect_qr_codes_for_tracking},
     settings_window::{
         SettingsSnapshot, SettingsWindow, WM_APP_SETTINGS_APPLY_HOTKEY, WM_APP_SETTINGS_CLOSED,
         WM_APP_SETTINGS_INSTALL_AUTOSTART, WM_APP_SETTINGS_OPEN_LOGS, WM_APP_SETTINGS_RECORDING,
@@ -30,7 +30,11 @@ use crate::{
     touch::TouchController,
 };
 use anyhow::{Context, Result};
-use std::{collections::HashMap, mem::size_of};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -93,6 +97,12 @@ const CMD_TOGGLE_AUTO_TOUCH: usize = 1002;
 const CMD_OPEN_SETTINGS: usize = 1003;
 const CMD_EXIT: usize = 1004;
 
+/// High-frequency burst polling interval (~30 FPS) automatically engaged
+/// whenever the tracked QR updates rapidly (e.g. animated BC-UR / fountain-code
+/// data transfer), dropping back to the idle poll interval after quiet time.
+const QR_BURST_POLL_MS: u32 = 33;
+const QR_BURST_HOLD: Duration = Duration::from_millis(1500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WindowSnap {
     rect: ScreenRect,
@@ -114,21 +124,26 @@ struct SelectingSession {
 struct CastingSession {
     source_rect: ScreenRect,
     tracked_rect: ScreenRect,
-    payload: Vec<u8>,
-    miss_count: u32,
+    frame_key: Vec<u8>,
+    missing_since: Option<Instant>,
+    current_poll_ms: u32,
+    last_change_at: Option<Instant>,
+    burst_updates: u32,
+    track_hint: TrackHint,
+    last_good_roi: Option<(ScreenRect, Vec<u8>)>,
     woke_internal_display: bool,
     clip_cursor_active: bool,
     pre_cast_windows: HashMap<isize, WindowSnap>,
     _display_guard: Option<TemporaryInternalDisplay>,
     cast_window: CastWindow,
-    cast_frame: CastingFrame,
-    stop_badge: CastingBadge,
+    cast_frame: Option<CastingFrame>,
+    stop_badge: Option<CastingBadge>,
 }
 
 enum Mode {
     Idle,
     Selecting(SelectingSession),
-    Casting(CastingSession),
+    Casting(Box<CastingSession>),
 }
 
 struct AppState {
@@ -615,10 +630,10 @@ impl AppState {
             chosen.payload.len()
         );
 
-        let matrix = match encode_qr(&chosen.payload) {
+        let matrix = match chosen.to_cast_matrix() {
             Ok(m) => m,
             Err(err) => {
-                log_error!("Failed to re-encode QR matrix: {err:#}");
+                log_error!("Failed to build QR matrix: {err:#}");
                 self.show_toast(source_rect, tr().toast_encode_failed);
                 self.update_tray_icon();
                 return;
@@ -695,16 +710,22 @@ impl AppState {
                 chosen.rect,
             ),
             CastTarget::NoInternalPanel => {
-                let side =
-                    (source_rect.width().min(source_rect.height()) * 42 / 100).clamp(280, 480);
-                let preview = ScreenRect {
-                    left: source_rect.right - side - 40,
-                    top: source_rect.top + (source_rect.height() - side) / 2,
-                    right: source_rect.right - 40,
-                    bottom: source_rect.top + (source_rect.height() + side) / 2,
+                let single_monitor = enumerate_monitors().len() <= 1;
+                let preview = if single_monitor {
+                    source_rect
+                } else {
+                    let side =
+                        (source_rect.width().min(source_rect.height()) * 42 / 100).clamp(280, 480);
+                    ScreenRect {
+                        left: source_rect.right - side - 40,
+                        top: source_rect.top + (source_rect.height() - side) / 2,
+                        right: source_rect.right - 40,
+                        bottom: source_rect.top + (source_rect.height() + side) / 2,
+                    }
                 };
                 log_info!(
-                    "No internal panel present; using fallback preview window at {:?}",
+                    "No internal panel present (single_monitor={}); casting to {:?}",
+                    single_monitor,
                     preview
                 );
                 (
@@ -718,6 +739,13 @@ impl AppState {
                 )
             }
         };
+
+        // When only a single screen is active (or the cast window covers the
+        // source screen), hide the source QR border and close badge so they
+        // don't float awkwardly over the full-screen QR view; click/Esc still
+        // dismisses cleanly while background QR sync keeps running.
+        let hide_source_indicators =
+            enumerate_monitors().len() <= 1 || cast_rect == active_source_rect;
 
         // Preserve the original QR code's visual size by matching DIPs across
         // source VR DPI and target Surface DPI (with a comfortable scan minimum).
@@ -757,27 +785,33 @@ impl AppState {
             }
         };
 
-        let cast_frame = match CastingFrame::show(tracked_rect) {
-            Ok(f) => f,
-            Err(err) => {
-                log_error!("Failed to create CastingFrame: {err:#}");
-                drop(cast_window);
-                drop(display_guard);
-                self.update_tray_icon();
-                return;
-            }
-        };
+        let (cast_frame, stop_badge) = if hide_source_indicators {
+            (None, None)
+        } else {
+            let frame = match CastingFrame::show(tracked_rect) {
+                Ok(f) => f,
+                Err(err) => {
+                    log_error!("Failed to create CastingFrame: {err:#}");
+                    drop(cast_window);
+                    drop(display_guard);
+                    self.update_tray_icon();
+                    return;
+                }
+            };
 
-        let stop_badge = match CastingBadge::show(self.hwnd, tracked_rect, active_source_rect) {
-            Ok(b) => b,
-            Err(err) => {
-                log_error!("Failed to create CastingBadge: {err:#}");
-                drop(cast_frame);
-                drop(cast_window);
-                drop(display_guard);
-                self.update_tray_icon();
-                return;
-            }
+            let badge = match CastingBadge::show(self.hwnd, tracked_rect, active_source_rect) {
+                Ok(b) => b,
+                Err(err) => {
+                    log_error!("Failed to create CastingBadge: {err:#}");
+                    drop(frame);
+                    drop(cast_window);
+                    drop(display_guard);
+                    self.update_tray_icon();
+                    return;
+                }
+            };
+
+            (Some(frame), Some(badge))
         };
 
         // Keep cursor inside the VR display while the Surface internal screen is
@@ -789,11 +823,18 @@ impl AppState {
             false
         };
 
-        self.mode = Mode::Casting(CastingSession {
+        let idle_poll_ms = self.config.qr_poll_interval_ms.clamp(16, 2000);
+
+        self.mode = Mode::Casting(Box::new(CastingSession {
             source_rect: active_source_rect,
             tracked_rect,
-            payload: chosen.payload,
-            miss_count: 0,
+            frame_key: chosen.frame_key,
+            missing_since: None,
+            current_poll_ms: idle_poll_ms,
+            last_change_at: None,
+            burst_updates: 0,
+            track_hint: TrackHint::default(),
+            last_good_roi: None,
             woke_internal_display,
             clip_cursor_active,
             pre_cast_windows,
@@ -801,21 +842,38 @@ impl AppState {
             cast_window,
             cast_frame,
             stop_badge,
-        });
+        }));
+
+        if hide_source_indicators {
+            self.set_esc_hotkey(true);
+        }
 
         // Re-assert touch stays disabled while temporarily casting to Surface.
         self.reconcile_touch();
         self.update_tray_icon();
 
-        let interval = self.config.qr_poll_interval_ms.clamp(120, 2000);
-        unsafe {
-            let _ = SetTimer(Some(self.hwnd), TIMER_QR_SYNC, interval, None);
+        // Skip ROI polling when a capturable full-screen cast window covers the
+        // source QR (`--allow-capture` demo mode) so the cast window doesn't
+        // falsely auto-dismiss after seeing itself.
+        if !(hide_source_indicators && allow_window_capture()) {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_QR_SYNC, idle_poll_ms, None);
+            }
         }
     }
 
     fn poll_qr_sync(&mut self) {
+        let idle_poll_ms = self.config.qr_poll_interval_ms.clamp(16, 2000);
+        let burst_poll_ms = QR_BURST_POLL_MS.min(idle_poll_ms);
         let miss_threshold = self.config.qr_miss_threshold.max(1);
+        // Time-based disappearance threshold so high-frequency 30 FPS burst
+        // polling still tolerates ~1s of brief frame transitions without
+        // prematurely closing the cast.
+        let miss_timeout =
+            Duration::from_millis((u64::from(idle_poll_ms) * u64::from(miss_threshold)).max(600));
+        let now = Instant::now();
         let mut should_stop_reason: Option<&'static str> = None;
+        let mut next_timer_ms: Option<u32> = None;
 
         if let Mode::Casting(session) = &mut self.mode {
             // Re-assert cursor fence in case Windows cleared it transiently.
@@ -839,53 +897,103 @@ impl AppState {
 
                 match capture_rect_gray(roi) {
                     Ok(img) => {
-                        let found = detect_qr_codes(&img, false);
-                        let target_center = session.tracked_rect.center();
+                        let unchanged_pixels =
+                            session
+                                .last_good_roi
+                                .as_ref()
+                                .is_some_and(|(prev_roi, prev_luma)| {
+                                    *prev_roi == roi && *prev_luma == img.luma
+                                });
 
-                        let best = found.into_iter().min_by_key(|q| {
-                            let c = q.rect.center();
-                            let dx = i64::from(c.0 - target_center.0);
-                            let dy = i64::from(c.1 - target_center.1);
-                            dx * dx + dy * dy
-                        });
-
-                        if let Some(qr) = best {
-                            session.miss_count = 0;
-                            session.tracked_rect = qr.rect;
-                            session.cast_frame.reposition(qr.rect);
-                            session.stop_badge.reposition(qr.rect, session.source_rect);
-
-                            if qr.payload != session.payload {
-                                log_info!(
-                                    "Tracked QR payload changed ({} -> {} bytes); syncing Surface display",
-                                    session.payload.len(),
-                                    qr.payload.len()
-                                );
-                                if let Ok(matrix) = encode_qr(&qr.payload) {
-                                    session.cast_window.update_qr(&matrix);
-                                    session.payload = qr.payload;
-                                }
-                            }
+                        if unchanged_pixels {
+                            session.missing_since = None;
                         } else {
-                            session.miss_count += 1;
-                            if session.miss_count >= miss_threshold {
-                                should_stop_reason = Some("qr_disappeared");
+                            let found = detect_qr_codes_for_tracking(&img, &mut session.track_hint);
+                            let target_center = session.tracked_rect.center();
+
+                            let best = found.into_iter().min_by_key(|q| {
+                                let c = q.rect.center();
+                                let dx = i64::from(c.0 - target_center.0);
+                                let dy = i64::from(c.1 - target_center.1);
+                                dx * dx + dy * dy
+                            });
+
+                            if let Some(qr) = best {
+                                session.missing_since = None;
+                                session.last_good_roi = Some((roi, img.luma));
+                                if qr.rect != session.tracked_rect {
+                                    session.tracked_rect = qr.rect;
+                                    if let Some(frame) = &session.cast_frame {
+                                        frame.reposition(qr.rect);
+                                    }
+                                    if let Some(badge) = &session.stop_badge {
+                                        badge.reposition(qr.rect, session.source_rect);
+                                    }
+                                }
+
+                                if qr.frame_key != session.frame_key
+                                    && let Ok(matrix) = qr.to_cast_matrix()
+                                {
+                                    session.cast_window.update_qr(&matrix);
+                                    session.frame_key = qr.frame_key;
+                                    session.last_change_at = Some(now);
+                                    session.burst_updates = session.burst_updates.saturating_add(1);
+
+                                    if session.current_poll_ms != burst_poll_ms {
+                                        session.current_poll_ms = burst_poll_ms;
+                                        next_timer_ms = Some(burst_poll_ms);
+                                        log_info!(
+                                            "QR changed ({} bytes); entering burst sync ({}ms)",
+                                            qr.payload.len(),
+                                            burst_poll_ms
+                                        );
+                                    }
+                                }
+                            } else {
+                                session.last_good_roi = None;
+                                let since = *session.missing_since.get_or_insert(now);
+                                if now.duration_since(since) >= miss_timeout {
+                                    should_stop_reason = Some("qr_disappeared");
+                                }
                             }
                         }
                     }
                     Err(err) => {
                         log_warn!("ROI capture during QR sync failed: {err:#}");
-                        session.miss_count += 1;
-                        if session.miss_count >= miss_threshold {
+                        session.last_good_roi = None;
+                        let since = *session.missing_since.get_or_insert(now);
+                        if now.duration_since(since) >= miss_timeout {
                             should_stop_reason = Some("capture_failed");
                         }
                     }
+                }
+
+                // Wind down from 30 FPS burst polling back to idle poll once the
+                // QR stays static for QR_BURST_HOLD.
+                if should_stop_reason.is_none()
+                    && session.current_poll_ms != idle_poll_ms
+                    && session
+                        .last_change_at
+                        .is_some_and(|t| now.duration_since(t) >= QR_BURST_HOLD)
+                {
+                    log_info!(
+                        "QR static again after {} update(s); returning to {}ms sync",
+                        session.burst_updates,
+                        idle_poll_ms
+                    );
+                    session.burst_updates = 0;
+                    session.current_poll_ms = idle_poll_ms;
+                    next_timer_ms = Some(idle_poll_ms);
                 }
             }
         }
 
         if let Some(reason) = should_stop_reason {
             self.stop_casting(reason);
+        } else if let Some(ms) = next_timer_ms {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_QR_SYNC, ms, None);
+            }
         }
     }
 
@@ -899,6 +1007,7 @@ impl AppState {
         };
 
         log_info!("Stopping QR cast (reason={reason})");
+        self.set_esc_hotkey(false);
 
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_QR_SYNC);
@@ -934,7 +1043,7 @@ impl AppState {
             stop_badge,
             _display_guard,
             ..
-        } = session;
+        } = *session;
         drop(stop_badge);
         drop(cast_frame);
         drop(cast_window);
@@ -1430,7 +1539,11 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ESC_ID => {
-            app.cancel_selecting();
+            match app.mode {
+                Mode::Selecting(_) => app.cancel_selecting(),
+                Mode::Casting(_) => app.stop_casting("esc"),
+                Mode::Idle => app.set_esc_hotkey(false),
+            }
             LRESULT(0)
         }
         WM_APP_TRAY => {

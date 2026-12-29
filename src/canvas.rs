@@ -1105,19 +1105,24 @@ fn draw_airplay_cast_icon(
     );
 }
 
-/// Renders the full-screen Surface QR cast surface: deep neutral matte backdrop
-/// with a centered white QR card sized to match `target_qr_px` (preserving the
-/// original on-screen QR size so it is convenient up close without being
-/// readable from across the room) and integer-scaled razor-sharp QR modules.
-pub fn render_cast_surface(
-    width: usize,
-    height: usize,
+const CAST_BG: Rgba = Rgba::new(14, 17, 23, 255);
+
+/// Paints (or updates in-place) the centered white QR card + drop shadow into an
+/// existing full-screen cast `surface` with zero heap allocations.
+///
+/// Returns `(card_dirty_rect, redraw_rect)`:
+/// - `card_dirty_rect`: bounding box of the newly painted card + drop shadow
+///   (pass this back as `prev_dirty` on the next update).
+/// - `redraw_rect`: union of `prev_dirty` and `card_dirty_rect` — the exact
+///   dirty sub-rectangle that changed and needs blitting to the window.
+pub fn paint_cast_qr_card(
+    surface: &mut Surface,
     matrix: &QrMatrix,
     target_qr_px: usize,
-) -> Surface {
-    let mut surface = Surface::new(width, height);
-    surface.clear(Rgba::new(14, 17, 23, 255));
-
+    prev_dirty: Option<ScreenRect>,
+) -> (ScreenRect, ScreenRect) {
+    let width = surface.width;
+    let height = surface.height;
     let min_dim = width.min(height);
     let max_card = ((min_dim as f32) * 0.72).floor() as usize;
     let max_qr_px = ((max_card as f32) * 0.80).floor() as usize;
@@ -1135,6 +1140,29 @@ pub fn render_cast_surface(
     let card_x = (width.saturating_sub(card_size)) / 2;
     let card_y = (height.saturating_sub(card_size)) / 2;
     let radius = ((card_size as f32) * 0.055).clamp(12.0, 24.0);
+
+    let new_dirty = ScreenRect {
+        left: (card_x as i32 - 8).max(0),
+        top: (card_y as i32 - 5).max(0),
+        right: ((card_x + card_size) as i32 + 8).min(width as i32),
+        bottom: ((card_y + card_size) as i32 + 12).min(height as i32),
+    };
+    let redraw_rect = match prev_dirty {
+        Some(prev) => prev.union(new_dirty),
+        None => new_dirty,
+    };
+
+    // Reset only the changed card area to the matte backdrop (skipping the rest
+    // of the 2880x1920 surface for sub-millisecond animated QR updates).
+    if prev_dirty.is_some() {
+        surface.fill_rect_opaque(
+            redraw_rect.left,
+            redraw_rect.top,
+            redraw_rect.right,
+            redraw_rect.bottom,
+            CAST_BG,
+        );
+    }
 
     // Subtle elevation halo behind the white QR card
     surface.fill_rounded_rect(
@@ -1175,7 +1203,23 @@ pub fn render_cast_surface(
         }
     }
 
-    surface
+    (new_dirty, redraw_rect)
+}
+
+/// Renders the full-screen Surface QR cast surface: deep neutral matte backdrop
+/// with a centered white QR card sized to match `target_qr_px` (preserving the
+/// original on-screen QR size so it is convenient up close without being
+/// readable from across the room) and integer-scaled razor-sharp QR modules.
+pub fn render_cast_surface(
+    width: usize,
+    height: usize,
+    matrix: &QrMatrix,
+    target_qr_px: usize,
+) -> (Surface, ScreenRect) {
+    let mut surface = Surface::new(width, height);
+    surface.clear(CAST_BG);
+    let (card_dirty, _) = paint_cast_qr_card(&mut surface, matrix, target_qr_px, None);
+    (surface, card_dirty)
 }
 
 /// Renders the A1 "Orbiting Comet Sweep" animated border around an actively
@@ -1544,7 +1588,7 @@ mod tests {
         let payload = b"https://qr.alipay.com/fkx1234567890abcdef".to_vec();
         let matrix = encode_qr(&payload).expect("encode");
         // Original 200px QR on 96 DPI VR -> ~400px at 200% DPI on Surface Pro 11
-        let surface = render_cast_surface(2880, 1920, &matrix, 400);
+        let (surface, _) = render_cast_surface(2880, 1920, &matrix, 400);
 
         let mut luma = Vec::with_capacity(surface.width * surface.height);
         for px in surface.bgra.as_chunks::<4>().0 {
@@ -1656,5 +1700,23 @@ mod tests {
         assert!(s0.bgra[top_idx + 1] > s0.bgra[top_idx + 2]);
         // Advancing phase visibly moves the comet around the perimeter
         assert_ne!(s0.bgra, s1.bgra);
+    }
+
+    #[test]
+    fn incremental_cast_card_update_matches_fresh_render_across_qr_versions() {
+        let dense = encode_qr(&vec![b'A'; 420]).expect("encode dense");
+        let small = encode_qr(b"https://example.com/hi").expect("encode small");
+
+        let (mut incremental, mut dirty) = render_cast_surface(960, 640, &dense, 320);
+        let (next_dirty, redraw) = paint_cast_qr_card(&mut incremental, &small, 320, Some(dirty));
+        assert!(redraw.width() >= next_dirty.width() && redraw.height() >= next_dirty.height());
+        dirty = next_dirty;
+
+        let (fresh_small, _) = render_cast_surface(960, 640, &small, 320);
+        assert_eq!(incremental.bgra, fresh_small.bgra);
+
+        let (_, _) = paint_cast_qr_card(&mut incremental, &dense, 320, Some(dirty));
+        let (fresh_dense, _) = render_cast_surface(960, 640, &dense, 320);
+        assert_eq!(incremental.bgra, fresh_dense.bgra);
     }
 }

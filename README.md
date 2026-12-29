@@ -88,6 +88,7 @@ All user data lives under **`%LOCALAPPDATA%\vr-companion\`**:
 | `--uninstall-self` | Restore touchscreen, remove the scheduled task and Start Menu shortcut, and delete the installed binary. |
 | `--restore-touch` | Force-enable any HID touchscreen device previously disabled by VR Companion. |
 | `--replace` | Gracefully close an existing running instance and take over. |
+| `--allow-capture` | Skip `WDA_EXCLUDEFROMCAPTURE` on overlays/cast windows (and replace any running instance) so screen-recording software can record demos. |
 
 ## Build from Source
 

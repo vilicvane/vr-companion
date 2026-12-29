@@ -92,6 +92,15 @@ impl ScreenRect {
         }
     }
 
+    pub fn union(self, other: ScreenRect) -> ScreenRect {
+        ScreenRect {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
     pub fn iou(self, other: ScreenRect) -> f32 {
         let inter_l = self.left.max(other.left);
         let inter_t = self.top.max(other.top);

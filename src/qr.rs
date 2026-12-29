@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow};
 use qrcode::{Color, EcLevel, QrCode, Version, bits::Bits};
 use rxing::{
     Binarizer, BinaryBitmap, DecodeHints, Luma8LuminanceSource,
-    common::{DetectorRXingResult, GlobalHistogramBinarizer, HybridBinarizer},
+    common::{BitMatrix, DetectorRXingResult, GlobalHistogramBinarizer, HybridBinarizer},
     multi::qrcode::detector::MultiDetector,
     qrcode::decoder::{self, QRCodeDecoderMetaData},
 };
@@ -13,6 +13,32 @@ pub struct DetectedQr {
     pub rect: ScreenRect,
     pub corners: [(i32, i32); 4],
     pub payload: Vec<u8>,
+    /// Canonical frame identity key distinguishing updates across both normal
+    /// payloads and Structured Append chunks.
+    pub frame_key: Vec<u8>,
+    /// Preserved raw module grid when `encode_qr` cannot represent the source
+    /// faithfully (e.g. Structured Append headers or max-capacity Version 40-L).
+    pub direct_matrix: Option<QrMatrix>,
+}
+
+impl DetectedQr {
+    /// Builds the clean display matrix for `CastWindow`, forwarding `direct_matrix`
+    /// verbatim for Structured Append / overflow QRs and re-encoding crisp modules
+    /// (stripping center logos/noise) for regular QRs.
+    pub fn to_cast_matrix(&self) -> Result<QrMatrix> {
+        if let Some(matrix) = &self.direct_matrix {
+            return Ok(matrix.clone());
+        }
+        encode_qr(&self.payload)
+    }
+}
+
+/// Remembers which decoder & polarity succeeded on the previous frame so
+/// high-frequency animated QR tracking hits the fastest pass immediately.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrackHint {
+    pub prefer_rxing: bool,
+    pub prefer_inverted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +174,69 @@ pub fn detect_qr_codes(image: &CapturedGray, allow_downscale: bool) -> Vec<Detec
     found
 }
 
+/// Low-latency ROI detector tuned for high-frequency animated QR tracking
+/// (20-30 FPS). Tries the fastest matching engine (`rqrr` by default, ~1-2ms
+/// on a tight ROI) and previously observed polarity first, only falling back to
+/// `rxing` or inverted polarity when needed.
+pub fn detect_qr_codes_for_tracking(image: &CapturedGray, hint: &mut TrackHint) -> Vec<DetectedQr> {
+    if image.width < 21 || image.height < 21 {
+        return Vec::new();
+    }
+
+    let try_pass = |luma: &[u8], use_rxing: bool| -> Vec<DetectedQr> {
+        if use_rxing {
+            run_rxing_pass(
+                luma,
+                image.width,
+                image.height,
+                image.origin_x,
+                image.origin_y,
+                1,
+            )
+        } else {
+            run_rqrr_pass(
+                luma,
+                image.width,
+                image.height,
+                image.origin_x,
+                image.origin_y,
+                1,
+            )
+        }
+    };
+
+    let primary_inv = hint.prefer_inverted;
+    let primary_rx = hint.prefer_rxing;
+
+    // Lazy inverted buffer computed only if an inverted pass is actually attempted.
+    let mut inverted_buf: Option<Vec<u8>> = None;
+
+    let attempts = [
+        (primary_inv, primary_rx),
+        (primary_inv, !primary_rx),
+        (!primary_inv, primary_rx),
+        (!primary_inv, !primary_rx),
+    ];
+
+    for (inv, use_rxing) in attempts {
+        let luma: &[u8] = if !inv {
+            &image.luma
+        } else {
+            inverted_buf
+                .get_or_insert_with(|| image.luma.iter().map(|&v| 255 - v).collect())
+                .as_slice()
+        };
+        let found = try_pass(luma, use_rxing);
+        if !found.is_empty() {
+            hint.prefer_inverted = inv;
+            hint.prefer_rxing = use_rxing;
+            return found;
+        }
+    }
+
+    Vec::new()
+}
+
 fn run_rqrr_pass(
     luma: &[u8],
     width: usize,
@@ -181,14 +270,63 @@ fn run_rqrr_pass(
             continue;
         }
 
+        let direct_matrix = if payload.len() > 2000 {
+            rqrr_grid_to_qr_matrix(&grid.grid)
+        } else {
+            None
+        };
+        let frame_key = payload.clone();
+
         results.push(DetectedQr {
             rect,
             corners,
             payload,
+            frame_key,
+            direct_matrix,
         });
     }
 
     results
+}
+
+fn rqrr_grid_to_qr_matrix<G: rqrr::BitGrid>(grid: &G) -> Option<QrMatrix> {
+    let side = grid.size();
+    if !(21..=177).contains(&side) {
+        return None;
+    }
+    let mut dark = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            dark.push(grid.bit(y, x));
+        }
+    }
+    Some(QrMatrix {
+        modules_per_side: side,
+        dark,
+    })
+}
+
+fn bitmatrix_to_qr_matrix(bits: &BitMatrix, mirrored: bool) -> Option<QrMatrix> {
+    let w = bits.getWidth() as usize;
+    let h = bits.getHeight() as usize;
+    if w != h || !(21..=177).contains(&w) {
+        return None;
+    }
+    let mut dark = Vec::with_capacity(w * w);
+    for y in 0..w {
+        for x in 0..w {
+            let is_dark = if mirrored {
+                bits.get(y as u32, x as u32)
+            } else {
+                bits.get(x as u32, y as u32)
+            };
+            dark.push(is_dark);
+        }
+    }
+    Some(QrMatrix {
+        modules_per_side: w,
+        dark,
+    })
 }
 
 fn run_rxing_pass(
@@ -243,17 +381,48 @@ fn detect_rxing_bitmap<B: Binarizer>(
             continue;
         };
 
-        let payload = decoded.getText().as_bytes().to_vec();
+        let byte_segments = decoded.getByteSegments();
+        let text = decoded.getText();
+        let payload = if !byte_segments.is_empty() && (text.is_empty() || text.contains('\u{FFFD}'))
+        {
+            let mut raw = Vec::new();
+            for seg in byte_segments {
+                raw.extend_from_slice(seg);
+            }
+            raw
+        } else {
+            text.as_bytes().to_vec()
+        };
         if payload.is_empty() {
             continue;
         }
 
         let mut pts = det.getPoints().to_vec();
+        let mut mirrored = decoded.getIsMirrored();
         if let Some(other) = decoded.getOther()
             && let Some(meta) = other.downcast_ref::<QRCodeDecoderMetaData>()
         {
+            mirrored |= meta.isMirrored();
             meta.applyMirroredCorrection(&mut pts);
         }
+
+        let has_sa = decoded.hasStructuredAppend();
+        let frame_key = if has_sa {
+            let mut key = Vec::with_capacity(6 + payload.len());
+            key.extend_from_slice(b"\0SA:");
+            key.push(decoded.getStructuredAppendSequenceNumber() as u8);
+            key.push(decoded.getStructuredAppendParity() as u8);
+            key.extend_from_slice(&payload);
+            key
+        } else {
+            payload.clone()
+        };
+
+        let direct_matrix = if has_sa || payload.len() > 2000 {
+            bitmatrix_to_qr_matrix(bits, mirrored)
+        } else {
+            None
+        };
 
         if pts.len() < 3 {
             continue;
@@ -310,6 +479,8 @@ fn detect_rxing_bitmap<B: Binarizer>(
             rect,
             corners,
             payload,
+            frame_key,
+            direct_matrix,
         });
     }
 
@@ -500,5 +671,53 @@ mod tests {
         let detected = detect_qr_codes(&img, true);
         assert_eq!(detected.len(), 1);
         assert_eq!(detected[0].payload, payload);
+    }
+
+    #[test]
+    fn round_trips_raw_non_utf8_binary_qr_and_fast_tracking_hint() {
+        let w = 420;
+        let h = 420;
+        let mut luma = vec![24u8; w * h];
+        // Arbitrary non-UTF-8 binary frame (e.g. raw fountain-code / binary transfer chunk)
+        let binary_payload: Vec<u8> = (0u8..=255).step_by(3).collect();
+        let matrix = encode_qr(&binary_payload).expect("encode binary");
+
+        paint_qr_into_gray(&mut luma, w, 60, 60, 6, 4, &matrix, false, false);
+        let img = CapturedGray {
+            origin_x: 0,
+            origin_y: 0,
+            width: w,
+            height: h,
+            luma,
+        };
+
+        // Full detect (rxing-first) must preserve exact non-UTF-8 bytes without U+FFFD mangling
+        let full = detect_qr_codes(&img, false);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].payload, binary_payload);
+
+        // Fast tracking (rqrr-first) must also preserve exact bytes and remember rqrr + normal
+        let mut hint = TrackHint::default();
+        let tracked = detect_qr_codes_for_tracking(&img, &mut hint);
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].payload, binary_payload);
+        assert_eq!(tracked[0].frame_key, full[0].frame_key);
+        assert!(!hint.prefer_rxing);
+        assert!(!hint.prefer_inverted);
+
+        // Dark-mode inverted frame updates TrackHint automatically
+        let mut inv_luma = vec![20u8; w * h];
+        paint_qr_into_gray(&mut inv_luma, w, 60, 60, 6, 4, &matrix, true, false);
+        let inv_img = CapturedGray {
+            origin_x: 0,
+            origin_y: 0,
+            width: w,
+            height: h,
+            luma: inv_luma,
+        };
+        let inv_tracked = detect_qr_codes_for_tracking(&inv_img, &mut hint);
+        assert_eq!(inv_tracked.len(), 1);
+        assert_eq!(inv_tracked[0].payload, binary_payload);
+        assert!(hint.prefer_inverted);
     }
 }

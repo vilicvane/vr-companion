@@ -8,7 +8,15 @@ use crate::{
     elevation::wide,
 };
 use anyhow::{Context, Result, bail};
-use std::{mem::size_of, ptr, sync::Once, time::Instant};
+use std::{
+    mem::size_of,
+    ptr,
+    sync::{
+        Once,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -43,6 +51,27 @@ pub const WM_APP_QR_SELECTED: u32 = WM_APP + 20;
 pub const WM_APP_OVERLAY_CANCELLED: u32 = WM_APP + 21;
 pub const WM_APP_STOP_CAST: u32 = WM_APP + 22;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+static ALLOW_WINDOW_CAPTURE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_window_capture(allow: bool) {
+    ALLOW_WINDOW_CAPTURE.store(allow, Ordering::Relaxed);
+}
+
+pub fn allow_window_capture() -> bool {
+    ALLOW_WINDOW_CAPTURE.load(Ordering::Relaxed)
+}
+
+/// Excludes `hwnd` from screen captures (`WDA_EXCLUDEFROMCAPTURE`) unless
+/// `--allow-capture` was explicitly passed for screen-recording demos.
+pub(crate) fn apply_capture_exclusion(hwnd: HWND) {
+    if !allow_window_capture() {
+        // SAFETY: Valid HWND owned by this thread.
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+}
 const TIMER_SELECT_ANIM: usize = 1;
 const TIMER_FRAME_ANIM: usize = 1;
 const TIMER_BADGE_ANIM: usize = 1;
@@ -405,10 +434,7 @@ impl SelectingOverlay {
         };
 
         // Exclude our overlay from screen captures so subsequent scans never see it.
-        // SAFETY: Valid HWND owned by this thread.
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        apply_capture_exclusion(hwnd);
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let dpi_scale = dpi as f32 / 96.0;
@@ -688,9 +714,7 @@ impl CastingFrame {
         };
 
         // Exclude from screen captures so the 250ms QR tracker never sees our glow.
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        apply_capture_exclusion(hwnd);
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let dpi_scale = dpi as f32 / 96.0;
@@ -911,9 +935,7 @@ impl CastingBadge {
             .context("create casting stop badge")?
         };
 
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        apply_capture_exclusion(hwnd);
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let dpi_scale = dpi as f32 / 96.0;
@@ -1130,9 +1152,7 @@ impl ToastBanner {
             .context("create toast banner")?
         };
 
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        apply_capture_exclusion(hwnd);
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let scale = dpi as f32 / 96.0;

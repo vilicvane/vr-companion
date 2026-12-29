@@ -88,6 +88,7 @@
 | `--uninstall-self` | 恢复触控屏，移除计划任务与开始菜单快捷方式，并清理已安装的程序文件。 |
 | `--restore-touch` | 强制重新启用此前被 VR Companion 禁用的 HID 触控设备。 |
 | `--replace` | 优雅关闭正在运行的旧实例并接管运行。 |
+| `--allow-capture` | 取消遮罩与投屏窗口的 `WDA_EXCLUDEFROMCAPTURE` 保护（并接管现有实例），方便使用 OBS / 截图工具等录屏软件录制演示视频。 |
 
 ## 从源码构建
 

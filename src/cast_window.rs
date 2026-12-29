@@ -1,8 +1,8 @@
 use crate::{
-    canvas::{Surface, render_cast_surface},
+    canvas::{Surface, paint_cast_qr_card, render_cast_surface},
     display::ScreenRect,
     elevation::wide,
-    overlay::WM_APP_STOP_CAST,
+    overlay::{WM_APP_STOP_CAST, apply_capture_exclusion},
     qr::QrMatrix,
 };
 use anyhow::{Context, Result};
@@ -18,10 +18,9 @@ use windows::{
         UI::WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
             GetWindowLongPtrW, HWND_TOPMOST, MA_NOACTIVATE, PostMessageW, RegisterClassW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND,
-            WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_PAINT,
+            WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         },
     },
     core::PCWSTR,
@@ -52,6 +51,7 @@ struct CastWindowState {
     owner: HWND,
     click_to_dismiss: bool,
     surface: Surface,
+    card_dirty: ScreenRect,
 }
 
 /// Full-screen non-activating QR display window placed on the Surface internal
@@ -59,8 +59,6 @@ struct CastWindowState {
 /// internal panel).
 pub struct CastWindow {
     hwnd: HWND,
-    width: usize,
-    height: usize,
     target_qr_px: usize,
 }
 
@@ -99,15 +97,14 @@ impl CastWindow {
         };
 
         // Exclude from capture in case fallback preview shares the source monitor.
-        unsafe {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-        }
+        apply_capture_exclusion(hwnd);
 
-        let surface = render_cast_surface(width, height, matrix, target_qr_px);
+        let (surface, card_dirty) = render_cast_surface(width, height, matrix, target_qr_px);
         let state = Box::new(CastWindowState {
             owner,
             click_to_dismiss,
             surface,
+            card_dirty,
         });
         let raw = Box::into_raw(state);
 
@@ -127,26 +124,30 @@ impl CastWindow {
             let _ = UpdateWindow(hwnd);
         }
 
-        Ok(Self {
-            hwnd,
-            width,
-            height,
-            target_qr_px,
-        })
+        Ok(Self { hwnd, target_qr_px })
     }
 
     pub fn update_qr(&mut self, matrix: &QrMatrix) {
         if self.hwnd.is_invalid() {
             return;
         }
-        let next = render_cast_surface(self.width, self.height, matrix, self.target_qr_px);
 
-        // SAFETY: Runs on the UI thread owning this HWND; swaps rendered pixel buffer.
+        // SAFETY: Runs on the UI thread owning this HWND; updates only the
+        // centered QR card sub-rectangle in-place without reallocating the
+        // full-screen surface, then blits just that dirty rect.
         unsafe {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut CastWindowState;
             if !ptr.is_null() {
-                (*ptr).surface = next;
-                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                let state = &mut *ptr;
+                let (next_card_dirty, redraw_rect) = paint_cast_qr_card(
+                    &mut state.surface,
+                    matrix,
+                    self.target_qr_px,
+                    Some(state.card_dirty),
+                );
+                state.card_dirty = next_card_dirty;
+                let dirty_win32 = redraw_rect.to_win32();
+                let _ = InvalidateRect(Some(self.hwnd), Some(&dirty_win32), false);
                 let _ = UpdateWindow(self.hwnd);
             }
         }
@@ -194,36 +195,48 @@ unsafe extern "system" fn cast_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: Standard BeginPaint / SetDIBitsToDevice / EndPaint.
+            // Blits only the invalidated `ps.rcPaint` sub-rectangle by pointing
+            // a top-down DIB header directly at row `paint_t` of `surface.bgra`.
             unsafe {
                 let hdc = BeginPaint(hwnd, &mut ps);
                 let w = state.surface.width as i32;
                 let h = state.surface.height as i32;
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
+                let paint_l = ps.rcPaint.left.clamp(0, w);
+                let paint_t = ps.rcPaint.top.clamp(0, h);
+                let paint_r = ps.rcPaint.right.clamp(paint_l, w);
+                let paint_b = ps.rcPaint.bottom.clamp(paint_t, h);
+                let paint_w = paint_r - paint_l;
+                let paint_h = paint_b - paint_t;
+
+                if paint_w > 0 && paint_h > 0 {
+                    let row_offset = (paint_t as usize) * (w as usize) * 4;
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w,
+                            biHeight: -paint_h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let _ = SetDIBitsToDevice(
-                    hdc,
-                    0,
-                    0,
-                    w as u32,
-                    h as u32,
-                    0,
-                    0,
-                    0,
-                    h as u32,
-                    state.surface.bgra.as_ptr().cast(),
-                    &bmi,
-                    DIB_RGB_COLORS,
-                );
+                    };
+                    let _ = SetDIBitsToDevice(
+                        hdc,
+                        paint_l,
+                        paint_t,
+                        paint_w as u32,
+                        paint_h as u32,
+                        paint_l,
+                        0,
+                        0,
+                        paint_h as u32,
+                        state.surface.bgra.as_ptr().add(row_offset).cast(),
+                        &bmi,
+                        DIB_RGB_COLORS,
+                    );
+                }
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)

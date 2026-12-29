@@ -108,7 +108,12 @@ fn main() {
         .iter()
         .any(|a| a == "--uninstall-self" || a == "--uninstall-task");
     let flag_restore_touch = args.iter().any(|a| a == "--restore-touch");
-    let flag_replace = args.iter().any(|a| a == "--replace");
+    let flag_allow_capture = args.iter().any(|a| a == "--allow-capture");
+    let flag_replace = args.iter().any(|a| a == "--replace") || flag_allow_capture;
+
+    if flag_allow_capture {
+        overlay::set_allow_window_capture(true);
+    }
 
     if flag_restore_touch {
         let mut touch = touch::TouchController::new();
@@ -155,9 +160,10 @@ fn main() {
     };
 
     log_info!(
-        "VR Companion starting (elevated={}, from_install={}, exe={:?})",
+        "VR Companion starting (elevated={}, from_install={}, allow_capture={}, exe={:?})",
         elevation::is_elevated(),
         elevation::is_running_from_install_dir(),
+        flag_allow_capture,
         std::env::current_exe().ok()
     );
 
