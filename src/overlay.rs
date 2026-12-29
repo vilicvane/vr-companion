@@ -1,7 +1,7 @@
 use crate::{
     canvas::{
-        OverlayQrItem, QrItemAnim, Rgba, Surface, build_selecting_backdrop, copy_surface_rect,
-        draw_selecting_qr_item, ease_out_cubic, qr_corner_button_center,
+        OverlayQrItem, QR_BORDER_PAD_DIP, QrItemAnim, Rgba, Surface, build_selecting_backdrop,
+        copy_surface_rect, draw_selecting_qr_item, ease_out_cubic, qr_corner_button_center,
         render_casting_border_frame, render_stop_badge, selecting_item_dirty_bounds, step_smooth,
     },
     display::ScreenRect,
@@ -617,7 +617,7 @@ struct FrameState {
 
 impl FrameState {
     fn compute_layout(qr_rect: ScreenRect, dpi_scale: f32) -> ((i32, i32), usize, usize, f32) {
-        let pad = (6.0 * dpi_scale).round() as i32;
+        let pad = (QR_BORDER_PAD_DIP * dpi_scale).round() as i32;
         let glow_margin = (14.0 * dpi_scale).round() as i32;
         let expand = pad + glow_margin;
         let w = (qr_rect.width() + expand * 2).max(16) as usize;

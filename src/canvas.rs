@@ -778,6 +778,20 @@ fn rounded_rect_perimeter_param(
     (dist / total).rem_euclid(1.0)
 }
 
+/// Padding around detected QR modules for the clear cutout hole in `SelectingOverlay`.
+const QR_CUTOUT_PAD_DIP: f32 = 6.0;
+/// Breathing gap separating the cutout mask edge from the floating green border ring
+/// (mirrors the preview's outward offset so the ring floats cleanly instead of sitting
+/// glued directly onto the mask cutout seam).
+const QR_BORDER_OUTSET_DIP: f32 = 6.0;
+/// Total padding from detected QR modules to the floating border ring centerline,
+/// shared by `SelectingOverlay` and `CastingFrame` so clicking Cast morphs in place.
+pub const QR_BORDER_PAD_DIP: f32 = QR_CUTOUT_PAD_DIP + QR_BORDER_OUTSET_DIP;
+/// Corner radius of the clear cutout hole in `SelectingOverlay` (DIP).
+const QR_CUTOUT_RADIUS_DIP: f32 = 9.0;
+/// Concentric corner radius of the floating border ring (`cutout_r + outset`, DIP).
+pub const QR_BORDER_RADIUS_DIP: f32 = QR_CUTOUT_RADIUS_DIP + QR_BORDER_OUTSET_DIP;
+
 /// Shared top-right corner anchor (in screen coordinates) used by BOTH the
 /// selecting-mode Cast button and the casting-mode Close badge so clicking Cast
 /// seamlessly morphs the button in place without shifting under the cursor.
@@ -787,8 +801,9 @@ pub fn qr_corner_button_center(
     dpi_scale: f32,
 ) -> (f32, f32) {
     let margin = (26.0 * dpi_scale).round();
-    let raw_x = qr_rect.right as f32 + 2.0 * dpi_scale;
-    let raw_y = qr_rect.top as f32 - 2.0 * dpi_scale;
+    let corner_offset = (QR_BORDER_PAD_DIP - 2.5) * dpi_scale;
+    let raw_x = qr_rect.right as f32 + corner_offset;
+    let raw_y = qr_rect.top as f32 - corner_offset;
     let min_x = monitor_rect.left as f32 + margin;
     let max_x = (monitor_rect.right as f32 - margin).max(min_x);
     let min_y = monitor_rect.top as f32 + margin;
@@ -799,6 +814,7 @@ pub fn qr_corner_button_center(
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayQrItem {
     pub local_rect: ScreenRect,
+    pub hit_pad: i32,
     pub button_center: (f32, f32),
     pub button_radius: f32,
 }
@@ -815,6 +831,7 @@ impl OverlayQrItem {
             right: screen_rect.right - monitor_rect.left,
             bottom: screen_rect.bottom - monitor_rect.top,
         };
+        let hit_pad = (QR_BORDER_PAD_DIP * dpi_scale).round() as i32 + 2;
         let (scx, scy) = qr_corner_button_center(screen_rect, monitor_rect, dpi_scale);
         let button_center = (
             scx - monitor_rect.left as f32,
@@ -824,13 +841,14 @@ impl OverlayQrItem {
 
         Self {
             local_rect,
+            hit_pad,
             button_center,
             button_radius,
         }
     }
 
     pub fn hit_test(&self, x: i32, y: i32) -> bool {
-        let pad = 8;
+        let pad = self.hit_pad;
         let expanded = ScreenRect {
             left: self.local_rect.left - pad,
             top: self.local_rect.top - pad,
@@ -868,8 +886,8 @@ pub fn build_selecting_backdrop(
     let mut surface = Surface::new(width, height);
     surface.clear(Rgba::new(7, 10, 16, 134));
 
-    let pad = (6.0 * dpi_scale).round();
-    let corner_r = 11.0 * dpi_scale;
+    let pad = (QR_CUTOUT_PAD_DIP * dpi_scale).round();
+    let corner_r = QR_CUTOUT_RADIUS_DIP * dpi_scale;
 
     for item in items {
         let x0 = item.local_rect.left as f32 - pad;
@@ -890,7 +908,7 @@ pub fn selecting_item_dirty_bounds(
     height: usize,
     dpi_scale: f32,
 ) -> ScreenRect {
-    let pad = (6.0 * dpi_scale).round();
+    let pad = (QR_BORDER_PAD_DIP * dpi_scale).round();
     let glow_pad = (18.0 * dpi_scale).ceil();
     let btn_pad = item.button_radius * 1.15 + 12.0 * dpi_scale;
 
@@ -943,8 +961,8 @@ pub fn draw_selecting_qr_item(
     anim: QrItemAnim,
     dpi_scale: f32,
 ) {
-    let pad = (6.0 * dpi_scale).round();
-    let corner_r = 11.0 * dpi_scale;
+    let pad = (QR_BORDER_PAD_DIP * dpi_scale).round();
+    let corner_r = QR_BORDER_RADIUS_DIP * dpi_scale;
     let ht = anim.hover_t.clamp(0.0, 1.0);
     let pt = anim.press_t.clamp(0.0, 1.0);
 
@@ -1183,7 +1201,7 @@ pub fn render_casting_border_frame(
     let cy = (y0 + y1) * 0.5;
     let hx = (x1 - x0) * 0.5;
     let hy = (y1 - y0) * 0.5;
-    let r = (11.0 * dpi_scale).min(hx).min(hy);
+    let r = (QR_BORDER_RADIUS_DIP * dpi_scale).min(hx).min(hy);
 
     let intro = ease_out_cubic(intro_t);
     let base_alpha = lerp_f32(0.95, 0.38, intro);
@@ -1580,6 +1598,24 @@ mod tests {
         let (cx, cy) = qr.center();
         let center_alpha = surface.bgra[(cy as usize * 960 + cx as usize) * 4 + 3];
         assert_eq!(center_alpha, 1);
+
+        // Breathing gap between cutout edge (pad=6) and floating ring (pad=12)
+        // remains dimmed backdrop rather than gluing the ring directly onto the cutout
+        let gap_y = (qr.top - 9) as usize;
+        let gap_idx = (gap_y * 960 + cx as usize) * 4;
+        assert!(
+            (120..=150).contains(&surface.bgra[gap_idx + 3]),
+            "gap_alpha={}",
+            surface.bgra[gap_idx + 3]
+        );
+        // Floating ring sits outward at pad=12 with visible green stroke
+        let ring_y = (qr.top - 12) as usize;
+        let ring_idx = (ring_y * 960 + cx as usize) * 4;
+        assert!(
+            surface.bgra[ring_idx + 1] > surface.bgra[ring_idx + 2] + 80,
+            "ring_px={:?}",
+            &surface.bgra[ring_idx..ring_idx + 4]
+        );
 
         // Top-right circular button is opaque at the shared corner anchor
         let bx = item.button_center.0.round() as usize;
