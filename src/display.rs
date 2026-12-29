@@ -83,6 +83,13 @@ impl ScreenRect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    pub fn intersects(self, other: ScreenRect) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+
     pub fn padded_clamped(self, pad_x: i32, pad_y: i32, bounds: ScreenRect) -> ScreenRect {
         ScreenRect {
             left: (self.left - pad_x).max(bounds.left),

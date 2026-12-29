@@ -1,46 +1,51 @@
 use crate::{
     canvas::create_tray_icon,
-    capture::capture_rect_gray,
-    cast_window::CastWindow,
-    config::{AppConfig, HotkeySpec, LanguageSetting, load_config, save_config},
+    capture::{capture_rect_bgra, capture_rect_gray},
+    cast_window::{CastContent, CastWindow},
+    config::{AppConfig, HotkeySpec, LanguageSetting, TrayClickAction, load_config, save_config},
     display::{
         CastTarget, ScreenRect, TemporaryInternalDisplay, enumerate_monitors, pick_source_monitor,
         prepare_internal_display_for_cast, query_display_summary,
     },
     elevation::{
-        confirm_uninstall_dialog, install_dir, is_elevated, is_fully_installed,
-        is_running_from_install_dir, launch_self_elevated, open_folder,
-        perform_self_install_and_launch, perform_uninstall, wide,
+        confirm_enable_touch_guard_dialog, disable_autostart, enable_elevated_autostart,
+        enable_standard_autostart, is_autostart_installed, is_elevated,
+        is_elevated_autostart_installed, launch_self_elevated, open_folder,
+        run_self_elevated_and_wait, sync_autostart_mode, wide,
     },
-    i18n::{set_active_language, tr},
+    i18n::{set_active_language, tr, ui_font_name},
     log_error, log_info, log_warn,
     logging::data_dir,
     overlay::{
         CastingBadge, CastingFrame, SelectingOverlay, ToastBanner, WM_APP_OVERLAY_CANCELLED,
         WM_APP_QR_SELECTED, WM_APP_STOP_CAST, allow_window_capture,
     },
+    popup_menu::{PopupAlign, PopupEntry, PopupTheme, show_popup_menu},
     qr::{DetectedQr, TrackHint, detect_qr_codes, detect_qr_codes_for_tracking},
     settings_window::{
-        SettingsSnapshot, SettingsWindow, WM_APP_SETTINGS_APPLY_HOTKEY, WM_APP_SETTINGS_CLOSED,
-        WM_APP_SETTINGS_INSTALL_AUTOSTART, WM_APP_SETTINGS_OPEN_LOGS, WM_APP_SETTINGS_RECORDING,
+        SettingsSnapshot, SettingsWindow, TouchIndicator, WM_APP_SETTINGS_APPLY_HOTKEY,
+        WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_OPEN_LOGS, WM_APP_SETTINGS_RECORDING,
         WM_APP_SETTINGS_RELAUNCH_ADMIN, WM_APP_SETTINGS_RESET_HOTKEY,
-        WM_APP_SETTINGS_RESTORE_TOUCH, WM_APP_SETTINGS_SET_LANGUAGE, WM_APP_SETTINGS_TOGGLE_TOUCH,
-        WM_APP_SETTINGS_UNINSTALL_AUTOSTART,
+        WM_APP_SETTINGS_RESTORE_TOUCH, WM_APP_SETTINGS_SET_LANGUAGE,
+        WM_APP_SETTINGS_SET_TRAY_ACTION, WM_APP_SETTINGS_TOGGLE_AUTOSTART,
+        WM_APP_SETTINGS_TOGGLE_TOUCH,
     },
-    touch::TouchController,
+    touch::{TouchController, TouchStatus},
+    wxacode::{DetectedWxACode, detect_wxacodes},
 };
 use anyhow::{Context, Result};
 use std::{
     collections::HashMap,
     mem::size_of,
+    sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         System::{
-            LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW},
+            LibraryLoader::GetModuleHandleW,
             Power::{
                 HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification,
             },
@@ -58,31 +63,32 @@ use windows::{
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, ChangeWindowMessageFilterEx, ClipCursor, CreatePopupMenu,
-                CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-                DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos,
-                GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-                HICON, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, MF_CHECKED,
-                MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW, PostMessageW,
+                ChangeWindowMessageFilterEx, ClipCursor, CreateWindowExW, DefWindowProcW,
+                DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, GW_OWNER, GWL_EXSTYLE,
+                GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindow, GetWindowLongPtrW,
+                GetWindowRect, GetWindowThreadProcessId, HICON, IsIconic, IsWindow,
+                IsWindowVisible, IsZoomed, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW,
                 PostQuitMessage, REGISTER_NOTIFICATION_FLAGS, RegisterClassW,
                 RegisterWindowMessageW, SM_CXSMICON, SW_MAXIMIZE, SW_SHOWNOACTIVATE,
-                SWP_NOACTIVATE, SWP_NOZORDER, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-                TPM_WORKAREA, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
-                WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-                WM_HOTKEY, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST,
-                WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
-                WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+                WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY,
+                WM_LBUTTONUP, WM_NCDESTROY, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+                WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
             },
         },
     },
-    core::{BOOL, PCSTR, PCWSTR},
+    core::{BOOL, PCWSTR},
 };
 
 pub const CONTROLLER_CLASS: &str = "VRCompanionControllerWindow";
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 50;
+/// Cross-UIPI graceful shutdown message (`0x8035`) so a standard-privilege
+/// installer or uninstaller can cleanly close an elevated Admin instance.
+pub const WM_APP_REQUEST_EXIT: u32 = WM_APP + 53;
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
+const WM_APP_SCAN_COMPLETE: u32 = WM_APP + 54;
 const HOTKEY_ID: i32 = 1;
 const HOTKEY_ESC_ID: i32 = 2;
 const TRAY_UID: u32 = 1;
@@ -114,22 +120,56 @@ struct PendingWindowRestore {
     remaining_passes: u8,
 }
 
+enum DetectedCode {
+    Qr(DetectedQr),
+    WxACode(DetectedWxACode),
+}
+
+impl DetectedCode {
+    fn rect(&self) -> ScreenRect {
+        match self {
+            Self::Qr(q) => q.rect,
+            Self::WxACode(w) => w.rect,
+        }
+    }
+}
+
 struct SelectingSession {
     source_rect: ScreenRect,
     source_dpi: u32,
-    detected: Vec<DetectedQr>,
+    detected: Vec<DetectedCode>,
     _overlay: SelectingOverlay,
+}
+
+struct ScanResultPayload {
+    generation: u64,
+    source_rect: ScreenRect,
+    source_dpi: u32,
+    detected: Vec<DetectedCode>,
+    wx_count: usize,
+    qr_ms: u128,
+    wxa_ms: u128,
+}
+
+enum CastTracker {
+    Qr {
+        frame_key: Vec<u8>,
+        track_hint: TrackHint,
+    },
+    WxACode {
+        last_crop_bgra: Vec<u8>,
+        last_crop_dims: (usize, usize),
+    },
 }
 
 struct CastingSession {
     source_rect: ScreenRect,
     tracked_rect: ScreenRect,
-    frame_key: Vec<u8>,
+    tracker: CastTracker,
     missing_since: Option<Instant>,
     current_poll_ms: u32,
     last_change_at: Option<Instant>,
     burst_updates: u32,
-    track_hint: TrackHint,
     last_good_roi: Option<(ScreenRect, Vec<u8>)>,
     woke_internal_display: bool,
     clip_cursor_active: bool,
@@ -163,6 +203,9 @@ struct AppState {
     power_notify_monitor: Option<HPOWERNOTIFY>,
     touch: TouchController,
     mode: Mode,
+    next_scan_gen: u64,
+    active_scan_gen: Option<u64>,
+    completed_scan: Arc<Mutex<Option<ScanResultPayload>>>,
     toast: Option<ToastBanner>,
     settings_window: Option<SettingsWindow>,
     settings_notice: Option<(String, bool)>,
@@ -193,16 +236,21 @@ impl AppState {
             power_notify_monitor: None,
             touch: TouchController::new(),
             mode: Mode::Idle,
+            next_scan_gen: 0,
+            active_scan_gen: None,
+            completed_scan: Arc::new(Mutex::new(None)),
             toast: None,
             settings_window: None,
             settings_notice: None,
             pending_window_restore: None,
         };
 
-        // Allow Start Menu relaunch (Medium-IL) to ask an elevated High-IL
-        // instance to bring up its Settings window across UIPI.
+        // Allow Medium-IL relaunches (Start Menu) and the per-user Inno Setup
+        // installer/uninstaller to communicate cleanly with an elevated High-IL
+        // instance across UIPI.
         unsafe {
             let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_OPEN_SETTINGS, MSGFLT_ALLOW, None);
+            let _ = ChangeWindowMessageFilterEx(hwnd, WM_APP_REQUEST_EXIT, MSGFLT_ALLOW, None);
         }
 
         app.register_hotkey();
@@ -297,23 +345,41 @@ impl AppState {
         );
     }
 
+    fn set_tray_click_action(&mut self, action: TrayClickAction) {
+        if self.config.tray_click_action == action {
+            return;
+        }
+        self.config.tray_click_action = action;
+        let _ = save_config(&self.config);
+        self.settings_notice = None;
+        self.refresh_settings_window();
+        log_info!("Updated tray left-click action to {:?}", action);
+    }
+
     fn build_settings_snapshot(&self) -> SettingsSnapshot {
         let t = tr();
-        let installed = is_fully_installed();
-        let install_path_label = if installed {
-            t.install_path_installed(&install_dir())
-        } else {
-            t.install_path_portable.into()
-        };
+        let touch_status = self.touch.status();
+        let (touch_status_label, touch_indicator) =
+            if !self.config.auto_disable_touch && !self.elevated {
+                (t.touch_standby_standard.into(), TouchIndicator::Neutral)
+            } else {
+                let ind = match touch_status {
+                    TouchStatus::DisabledByUs(_) => TouchIndicator::Active,
+                    TouchStatus::NeedsElevation | TouchStatus::Error(_) => TouchIndicator::Warning,
+                    TouchStatus::Enabled | TouchStatus::NoTouchscreen => TouchIndicator::Neutral,
+                };
+                (touch_status.label(), ind)
+            };
         SettingsSnapshot {
             language: self.config.language,
+            tray_click_action: self.config.tray_click_action,
+            autostart_enabled: is_autostart_installed(),
             hotkey_label: self.hotkey_label.clone(),
             hotkey_registered: self.hotkey_registered,
             auto_disable_touch: self.config.auto_disable_touch,
             elevated: self.elevated,
-            installed,
-            install_path_label,
-            touch_status_label: self.touch.status().label(),
+            touch_status_label,
+            touch_indicator,
             notice: self.settings_notice.clone(),
         }
     }
@@ -541,7 +607,16 @@ impl AppState {
         }
     }
 
+    fn cancel_pending_scan(&mut self) {
+        if self.active_scan_gen.take().is_some() && matches!(self.mode, Mode::Idle) {
+            self.set_esc_hotkey(false);
+        }
+    }
+
     fn begin_qr_scan(&mut self) {
+        if self.active_scan_gen.is_some() {
+            return;
+        }
         self.toast = None;
 
         let Some(source) = pick_source_monitor() else {
@@ -565,34 +640,138 @@ impl AppState {
             }
         };
 
-        let detected = detect_qr_codes(&captured, true);
-        log_info!("QR scan complete: {} code(s) found", detected.len());
+        self.next_scan_gen = self.next_scan_gen.wrapping_add(1).max(1);
+        let generation = self.next_scan_gen;
+        self.active_scan_gen = Some(generation);
+        self.set_esc_hotkey(true);
 
-        if detected.is_empty() {
-            self.show_toast(source.rect, tr().toast_no_qr_found);
+        let completed_slot = Arc::clone(&self.completed_scan);
+        let raw_hwnd = self.hwnd.0 as isize;
+        let source_rect = source.rect;
+        let source_dpi = source.dpi;
+
+        // Run CPU-intensive code detection off the Win32 UI thread so the tray
+        // icon, menus, and hotkeys stay responsive even on dense multi-code screens.
+        let spawned = thread::Builder::new()
+            .name("vr-code-scan".into())
+            .spawn(move || {
+                let t_qr = Instant::now();
+                let qrs = detect_qr_codes(&captured, true);
+                let qr_ms = t_qr.elapsed().as_millis();
+
+                let t_wxa = Instant::now();
+                let wxas = detect_wxacodes(&captured, true);
+                let wxa_ms = t_wxa.elapsed().as_millis();
+
+                let mut detected: Vec<DetectedCode> =
+                    qrs.into_iter().map(DetectedCode::Qr).collect();
+                let mut wx_count = 0usize;
+                for wxa in wxas {
+                    let overlaps_qr = detected.iter().any(|existing| {
+                        let er = existing.rect();
+                        er.iou(wxa.rect) > 0.25
+                            || er.contains(wxa.center.0.round() as i32, wxa.center.1.round() as i32)
+                    });
+                    if !overlaps_qr {
+                        detected.push(DetectedCode::WxACode(wxa));
+                        wx_count += 1;
+                    }
+                }
+                detected.sort_by_key(|c| (c.rect().left, c.rect().top));
+
+                let payload = ScanResultPayload {
+                    generation,
+                    source_rect,
+                    source_dpi,
+                    detected,
+                    wx_count,
+                    qr_ms,
+                    wxa_ms,
+                };
+
+                if let Ok(mut slot) = completed_slot.lock()
+                    && slot
+                        .as_ref()
+                        .is_none_or(|prev| prev.generation < generation)
+                {
+                    *slot = Some(payload);
+                }
+
+                // SAFETY: PostMessageW is thread-safe; target HWND validates generation.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw_hwnd as *mut _)),
+                        WM_APP_SCAN_COMPLETE,
+                        WPARAM(generation as usize),
+                        LPARAM(0),
+                    );
+                }
+            });
+
+        if let Err(err) = spawned {
+            self.active_scan_gen = None;
+            self.set_esc_hotkey(false);
+            log_error!("Failed to spawn code-scan worker thread: {err:#}");
+            self.show_toast(source.rect, tr().toast_capture_failed);
+        }
+    }
+
+    fn finish_qr_scan(&mut self, expected_gen: usize) {
+        let payload = self
+            .completed_scan
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+
+        let Some(payload) = payload else {
+            return;
+        };
+
+        if self.active_scan_gen != Some(payload.generation)
+            || payload.generation as usize != expected_gen
+            || !matches!(self.mode, Mode::Idle)
+        {
+            return;
+        }
+        self.active_scan_gen = None;
+
+        log_info!(
+            "Code scan complete: {} total ({} QR, {} WxACode, qr={}ms, wxa={}ms)",
+            payload.detected.len(),
+            payload.detected.len() - payload.wx_count,
+            payload.wx_count,
+            payload.qr_ms,
+            payload.wxa_ms
+        );
+
+        if payload.detected.is_empty() {
+            self.set_esc_hotkey(false);
+            self.show_toast(payload.source_rect, tr().toast_no_qr_found);
             return;
         }
 
-        let rects: Vec<ScreenRect> = detected.iter().map(|q| q.rect).collect();
-        match SelectingOverlay::show(self.hwnd, source.rect, &rects) {
+        let rects: Vec<ScreenRect> = payload.detected.iter().map(DetectedCode::rect).collect();
+        match SelectingOverlay::show(self.hwnd, payload.source_rect, &rects) {
             Ok(overlay) => {
                 self.mode = Mode::Selecting(SelectingSession {
-                    source_rect: source.rect,
-                    source_dpi: source.dpi,
-                    detected,
+                    source_rect: payload.source_rect,
+                    source_dpi: payload.source_dpi,
+                    detected: payload.detected,
                     _overlay: overlay,
                 });
                 self.set_esc_hotkey(true);
                 self.update_tray_icon();
             }
             Err(err) => {
+                self.set_esc_hotkey(false);
                 log_error!("Failed to show selecting overlay: {err:#}");
-                self.show_toast(source.rect, tr().toast_overlay_failed);
+                self.show_toast(payload.source_rect, tr().toast_overlay_failed);
             }
         }
     }
 
     fn cancel_selecting(&mut self) {
+        self.cancel_pending_scan();
         self.set_esc_hotkey(false);
         if matches!(self.mode, Mode::Selecting(_)) {
             self.mode = Mode::Idle;
@@ -623,20 +802,57 @@ impl AppState {
             return;
         };
 
-        log_info!(
-            "User selected QR #{} at {:?} (payload {} bytes)",
-            index,
-            chosen.rect,
-            chosen.payload.len()
-        );
-
-        let matrix = match chosen.to_cast_matrix() {
-            Ok(m) => m,
-            Err(err) => {
-                log_error!("Failed to build QR matrix: {err:#}");
-                self.show_toast(source_rect, tr().toast_encode_failed);
-                self.update_tray_icon();
-                return;
+        let chosen_rect = chosen.rect();
+        let (cast_content, tracker) = match chosen {
+            DetectedCode::Qr(qr) => {
+                log_info!(
+                    "User selected QR #{} at {:?} (payload {} bytes)",
+                    index,
+                    qr.rect,
+                    qr.payload.len()
+                );
+                let matrix = match qr.to_cast_matrix() {
+                    Ok(m) => m,
+                    Err(err) => {
+                        log_error!("Failed to build QR matrix: {err:#}");
+                        self.show_toast(source_rect, tr().toast_encode_failed);
+                        self.update_tray_icon();
+                        return;
+                    }
+                };
+                (
+                    CastContent::Qr(matrix),
+                    CastTracker::Qr {
+                        frame_key: qr.frame_key,
+                        track_hint: TrackHint::default(),
+                    },
+                )
+            }
+            DetectedCode::WxACode(wxa) => {
+                log_info!(
+                    "User selected WxACode #{} at {:?} (r={:.1})",
+                    index,
+                    wxa.rect,
+                    wxa.outer_radius
+                );
+                let crop = match capture_rect_bgra(wxa.rect) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        log_error!("Failed to capture WxACode image: {err:#}");
+                        self.show_toast(source_rect, tr().toast_capture_failed);
+                        self.update_tray_icon();
+                        return;
+                    }
+                };
+                let last_crop_bgra = crop.bgra.clone();
+                let last_crop_dims = (crop.width, crop.height);
+                (
+                    CastContent::Image(crop),
+                    CastTracker::WxACode {
+                        last_crop_bgra,
+                        last_crop_dims,
+                    },
+                )
             }
         };
 
@@ -682,10 +898,10 @@ impl AppState {
                 let dx = updated_source.left - source_rect.left;
                 let dy = updated_source.top - source_rect.top;
                 let shifted_qr = ScreenRect {
-                    left: chosen.rect.left + dx,
-                    top: chosen.rect.top + dy,
-                    right: chosen.rect.right + dx,
-                    bottom: chosen.rect.bottom + dy,
+                    left: chosen_rect.left + dx,
+                    top: chosen_rect.top + dy,
+                    right: chosen_rect.right + dx,
+                    bottom: chosen_rect.bottom + dy,
                 };
                 (
                     Some(guard),
@@ -707,7 +923,7 @@ impl AppState {
                 false,
                 true,
                 source_rect,
-                chosen.rect,
+                chosen_rect,
             ),
             CastTarget::NoInternalPanel => {
                 let single_monitor = enumerate_monitors().len() <= 1;
@@ -735,7 +951,7 @@ impl AppState {
                     false,
                     true,
                     source_rect,
-                    chosen.rect,
+                    chosen_rect,
                 )
             }
         };
@@ -747,9 +963,9 @@ impl AppState {
         let hide_source_indicators =
             enumerate_monitors().len() <= 1 || cast_rect == active_source_rect;
 
-        // Preserve the original QR code's visual size by matching DIPs across
+        // Preserve the original code's visual size by matching DIPs across
         // source VR DPI and target Surface DPI (with a comfortable scan minimum).
-        let orig_px = chosen.rect.width().max(chosen.rect.height()) as f32;
+        let orig_px = chosen_rect.width().max(chosen_rect.height()) as f32;
         let orig_dip = orig_px * (96.0 / source_dpi.max(96) as f32);
         let cast_scale = cast_dpi.max(96) as f32 / 96.0;
         let min_qr_px = (140.0 * cast_scale).round() as usize;
@@ -771,7 +987,7 @@ impl AppState {
         let cast_window = match CastWindow::show(
             self.hwnd,
             cast_rect,
-            &matrix,
+            &cast_content,
             target_qr_px,
             click_to_dismiss,
         ) {
@@ -828,12 +1044,11 @@ impl AppState {
         self.mode = Mode::Casting(Box::new(CastingSession {
             source_rect: active_source_rect,
             tracked_rect,
-            frame_key: chosen.frame_key,
+            tracker,
             missing_since: None,
             current_poll_ms: idle_poll_ms,
             last_change_at: None,
             burst_updates: 0,
-            track_hint: TrackHint::default(),
             last_good_roi: None,
             woke_internal_display,
             clip_cursor_active,
@@ -908,52 +1123,106 @@ impl AppState {
                         if unchanged_pixels {
                             session.missing_since = None;
                         } else {
-                            let found = detect_qr_codes_for_tracking(&img, &mut session.track_hint);
                             let target_center = session.tracked_rect.center();
+                            match &mut session.tracker {
+                                CastTracker::Qr {
+                                    frame_key,
+                                    track_hint,
+                                } => {
+                                    let found = detect_qr_codes_for_tracking(&img, track_hint);
+                                    let best = found.into_iter().min_by_key(|q| {
+                                        let c = q.rect.center();
+                                        let dx = i64::from(c.0 - target_center.0);
+                                        let dy = i64::from(c.1 - target_center.1);
+                                        dx * dx + dy * dy
+                                    });
 
-                            let best = found.into_iter().min_by_key(|q| {
-                                let c = q.rect.center();
-                                let dx = i64::from(c.0 - target_center.0);
-                                let dy = i64::from(c.1 - target_center.1);
-                                dx * dx + dy * dy
-                            });
+                                    if let Some(qr) = best {
+                                        session.missing_since = None;
+                                        session.last_good_roi = Some((roi, img.luma));
+                                        if qr.rect != session.tracked_rect {
+                                            session.tracked_rect = qr.rect;
+                                            if let Some(frame) = &session.cast_frame {
+                                                frame.reposition(qr.rect);
+                                            }
+                                            if let Some(badge) = &session.stop_badge {
+                                                badge.reposition(qr.rect, session.source_rect);
+                                            }
+                                        }
 
-                            if let Some(qr) = best {
-                                session.missing_since = None;
-                                session.last_good_roi = Some((roi, img.luma));
-                                if qr.rect != session.tracked_rect {
-                                    session.tracked_rect = qr.rect;
-                                    if let Some(frame) = &session.cast_frame {
-                                        frame.reposition(qr.rect);
-                                    }
-                                    if let Some(badge) = &session.stop_badge {
-                                        badge.reposition(qr.rect, session.source_rect);
+                                        if qr.frame_key != *frame_key
+                                            && let Ok(matrix) = qr.to_cast_matrix()
+                                        {
+                                            session
+                                                .cast_window
+                                                .update_content(&CastContent::Qr(matrix));
+                                            *frame_key = qr.frame_key;
+                                            session.last_change_at = Some(now);
+                                            session.burst_updates =
+                                                session.burst_updates.saturating_add(1);
+
+                                            if session.current_poll_ms != burst_poll_ms {
+                                                session.current_poll_ms = burst_poll_ms;
+                                                next_timer_ms = Some(burst_poll_ms);
+                                                log_info!(
+                                                    "QR changed ({} bytes); entering burst sync ({}ms)",
+                                                    qr.payload.len(),
+                                                    burst_poll_ms
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        session.last_good_roi = None;
+                                        let since = *session.missing_since.get_or_insert(now);
+                                        if now.duration_since(since) >= miss_timeout {
+                                            should_stop_reason = Some("qr_disappeared");
+                                        }
                                     }
                                 }
+                                CastTracker::WxACode {
+                                    last_crop_bgra,
+                                    last_crop_dims,
+                                } => {
+                                    let found = detect_wxacodes(&img, false);
+                                    let best = found.into_iter().min_by_key(|w| {
+                                        let c = w.rect.center();
+                                        let dx = i64::from(c.0 - target_center.0);
+                                        let dy = i64::from(c.1 - target_center.1);
+                                        dx * dx + dy * dy
+                                    });
 
-                                if qr.frame_key != session.frame_key
-                                    && let Ok(matrix) = qr.to_cast_matrix()
-                                {
-                                    session.cast_window.update_qr(&matrix);
-                                    session.frame_key = qr.frame_key;
-                                    session.last_change_at = Some(now);
-                                    session.burst_updates = session.burst_updates.saturating_add(1);
+                                    if let Some(wxa) = best {
+                                        session.missing_since = None;
+                                        session.last_good_roi = Some((roi, img.luma));
+                                        if wxa.rect != session.tracked_rect {
+                                            session.tracked_rect = wxa.rect;
+                                            if let Some(frame) = &session.cast_frame {
+                                                frame.reposition(wxa.rect);
+                                            }
+                                            if let Some(badge) = &session.stop_badge {
+                                                badge.reposition(wxa.rect, session.source_rect);
+                                            }
+                                        }
 
-                                    if session.current_poll_ms != burst_poll_ms {
-                                        session.current_poll_ms = burst_poll_ms;
-                                        next_timer_ms = Some(burst_poll_ms);
-                                        log_info!(
-                                            "QR changed ({} bytes); entering burst sync ({}ms)",
-                                            qr.payload.len(),
-                                            burst_poll_ms
-                                        );
+                                        if let Ok(crop) = capture_rect_bgra(wxa.rect) {
+                                            let dims = (crop.width, crop.height);
+                                            if dims != *last_crop_dims
+                                                || crop.bgra != *last_crop_bgra
+                                            {
+                                                *last_crop_dims = dims;
+                                                *last_crop_bgra = crop.bgra.clone();
+                                                session
+                                                    .cast_window
+                                                    .update_content(&CastContent::Image(crop));
+                                            }
+                                        }
+                                    } else {
+                                        session.last_good_roi = None;
+                                        let since = *session.missing_since.get_or_insert(now);
+                                        if now.duration_since(since) >= miss_timeout {
+                                            should_stop_reason = Some("wxacode_disappeared");
+                                        }
                                     }
-                                }
-                            } else {
-                                session.last_good_roi = None;
-                                let since = *session.missing_since.get_or_insert(now);
-                                if now.duration_since(since) >= miss_timeout {
-                                    should_stop_reason = Some("qr_disappeared");
                                 }
                             }
                         }
@@ -1142,123 +1411,136 @@ impl AppState {
 
     fn show_tray_menu(&mut self) {
         let t = tr();
-        // Clean, user-focused tray menu grouped into:
-        // 1) Actions  2) Toggles  3) Settings & Exit
-        // SAFETY: Standard Win32 popup menu anchored at current cursor position.
+        let font_face = ui_font_name();
+        let primary_label = match &self.mode {
+            Mode::Casting(_) => t.menu_stop_cast(&self.hotkey_label),
+            _ => t.menu_scan_qr(&self.hotkey_label),
+        };
+
+        let items = vec![
+            PopupEntry::Item {
+                id: CMD_SCAN_OR_STOP,
+                label: primary_label,
+                checked: false,
+                font_face,
+            },
+            PopupEntry::Separator,
+            PopupEntry::Item {
+                id: CMD_TOGGLE_AUTO_TOUCH,
+                label: t.tray_toggle_touch.into(),
+                checked: self.config.auto_disable_touch,
+                font_face,
+            },
+            PopupEntry::Separator,
+            PopupEntry::Item {
+                id: CMD_OPEN_SETTINGS,
+                label: t.tray_settings.into(),
+                checked: false,
+                font_face,
+            },
+            PopupEntry::Item {
+                id: CMD_EXIT,
+                label: t.tray_exit.into(),
+                checked: false,
+                font_face,
+            },
+        ];
+
+        let mut pt = POINT::default();
+        // SAFETY: Queries current screen cursor position for native tray popup placement.
         unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-
-            // Actions
-            let primary_label = match &self.mode {
-                Mode::Casting(_) => t.menu_stop_cast(&self.hotkey_label),
-                _ => t.menu_scan_qr(&self.hotkey_label),
-            };
-            append_item(menu, CMD_SCAN_OR_STOP, &primary_label, MF_STRING);
-
-            // Toggles
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let auto_flags = MF_STRING
-                | if self.config.auto_disable_touch {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            append_item(menu, CMD_TOGGLE_AUTO_TOUCH, t.tray_toggle_touch, auto_flags);
-
-            // App
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append_item(menu, CMD_OPEN_SETTINGS, t.tray_settings, MF_STRING);
-            append_item(menu, CMD_EXIT, t.tray_exit, MF_STRING);
-
-            let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
+        }
 
-            // Clamp anchor inside the monitor's work area so the bottom of the
-            // menu sits flush above the taskbar instead of clipping behind it.
-            let (mut anchor_x, mut anchor_y) = (pt.x, pt.y);
-            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-                let work = mi.rcWork;
-                anchor_x = anchor_x.clamp(work.left, work.right);
-                anchor_y = anchor_y.clamp(work.top, work.bottom);
-            }
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenuEx(
-                menu,
-                (TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_WORKAREA).0,
-                anchor_x,
-                anchor_y,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
+        let dpi = current_primary_dpi();
+        let theme = if is_light_taskbar() {
+            PopupTheme::FluentLight
+        } else {
+            PopupTheme::FluentDark
+        };
+        if let Some(cmd) = show_popup_menu(
+            self.hwnd,
+            items,
+            (pt.x, pt.y),
+            PopupAlign::BottomLeft,
+            dpi,
+            theme,
+            0.0,
+        ) {
+            self.handle_command(cmd);
         }
     }
 
     fn toggle_auto_touch(&mut self) {
-        self.config.auto_disable_touch = !self.config.auto_disable_touch;
+        let enabling = !self.config.auto_disable_touch;
+        if enabling && !self.elevated {
+            let autostart = is_autostart_installed();
+            if !confirm_enable_touch_guard_dialog(autostart) {
+                self.refresh_settings_window();
+                return;
+            }
+            let args = if self.settings_window.is_some() {
+                "--enable-touch-guard --open-settings"
+            } else {
+                "--enable-touch-guard"
+            };
+            if let Err(err) = launch_self_elevated(args) {
+                log_warn!("Elevated --enable-touch-guard cancelled/failed: {err:#}");
+                self.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
+                self.refresh_settings_window();
+            } else {
+                self.shutdown();
+                unsafe { PostQuitMessage(0) };
+            }
+            return;
+        }
+
+        self.config.auto_disable_touch = enabling;
         let _ = save_config(&self.config);
+        sync_autostart_mode(enabling);
         self.settings_notice = None;
         self.reconcile_touch();
     }
 
-    fn install_autostart(&mut self) {
-        if self.elevated {
-            match perform_self_install_and_launch() {
-                Ok(()) => {
-                    log_info!("Installed self to fixed directory and relaunched");
-                    self.shutdown();
-                    unsafe { PostQuitMessage(0) };
+    fn toggle_autostart(&mut self) {
+        let currently_on = is_autostart_installed();
+        if currently_on {
+            if is_elevated_autostart_installed() && !self.elevated {
+                if let Err(err) = run_self_elevated_and_wait("--disable-autostart") {
+                    log_warn!("Elevated --disable-autostart cancelled/failed: {err:#}");
+                    self.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
+                } else {
+                    self.settings_notice = None;
                 }
-                Err(err) => {
-                    log_error!("Install self failed: {err:#}");
-                    self.settings_notice = Some((tr().notice_install_failed.into(), true));
-                    self.refresh_settings_window();
-                }
+            } else if let Err(err) = disable_autostart() {
+                log_error!("Disable autostart failed: {err:#}");
+                self.settings_notice = Some((tr().notice_autostart_failed.into(), true));
+            } else {
+                self.settings_notice = None;
             }
-        } else if let Err(err) = launch_self_elevated("--install-self") {
-            log_warn!("Elevated --install-self cancelled/failed: {err:#}");
-            self.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
-            self.refresh_settings_window();
         } else {
-            self.shutdown();
-            unsafe { PostQuitMessage(0) };
-        }
-    }
-
-    fn uninstall_autostart(&mut self) {
-        if !confirm_uninstall_dialog() {
-            return;
-        }
-
-        if self.elevated {
-            // Stop casting and restore touchscreen before removing the program.
-            self.shutdown();
-            let from_install = is_running_from_install_dir();
-            if let Err(err) = perform_uninstall(from_install) {
-                log_error!("Uninstall failed: {err:#}");
+            let res = if self.config.auto_disable_touch && self.elevated {
+                enable_elevated_autostart()
+            } else {
+                enable_standard_autostart()
+            };
+            if let Err(err) = res {
+                log_error!("Enable autostart failed: {err:#}");
+                self.settings_notice = Some((tr().notice_autostart_failed.into(), true));
+            } else {
+                self.settings_notice = None;
             }
-            unsafe { PostQuitMessage(0) };
-        } else if let Err(err) = launch_self_elevated("--uninstall-self") {
-            log_warn!("Elevated --uninstall-self cancelled/failed: {err:#}");
-            self.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
-            self.refresh_settings_window();
-        } else {
-            self.shutdown();
-            unsafe { PostQuitMessage(0) };
         }
+        self.refresh_settings_window();
     }
 
     fn relaunch_admin(&mut self) {
-        if let Err(err) = launch_self_elevated("--replace") {
+        let args = if self.settings_window.is_some() {
+            "--replace --open-settings"
+        } else {
+            "--replace"
+        };
+        if let Err(err) = launch_self_elevated(args) {
             log_warn!("Relaunch as admin cancelled/failed: {err:#}");
             self.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
             self.refresh_settings_window();
@@ -1321,49 +1603,17 @@ impl Drop for AppState {
     }
 }
 
-unsafe fn append_item(
-    menu: windows::Win32::UI::WindowsAndMessaging::HMENU,
-    id: usize,
-    text: &str,
-    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
-) {
-    let w = wide(text);
-    unsafe {
-        let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-    }
-}
-
-fn enable_dark_mode_menus() {
-    // Opt into Windows 10 1903+ / Windows 11 native dark-mode Win32 popup menus
-    // via uxtheme.dll ordinals #135 (SetPreferredAppMode(AllowDark)) and #136
-    // (FlushMenuThemes). Falls back cleanly if unavailable.
-    let dll = wide("uxtheme.dll");
-    // SAFETY: Standard dynamic lookup of documented Windows theme ordinals.
-    unsafe {
-        let Ok(hmod) = LoadLibraryW(PCWSTR(dll.as_ptr())) else {
-            return;
-        };
-        if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
-            let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
-                std::mem::transmute::<_, unsafe extern "system" fn(i32) -> i32>(proc_ptr);
-            let _ = set_preferred_app_mode(1); // AllowDark
-        }
-        if let Some(proc_ptr) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
-            let flush_menu_themes: unsafe extern "system" fn() =
-                std::mem::transmute::<_, unsafe extern "system" fn()>(proc_ptr);
-            flush_menu_themes();
-        }
-        let _ = FreeLibrary(hmod);
-    }
-}
-
-fn current_tray_icon_size() -> usize {
-    let primary_dpi = enumerate_monitors()
+fn current_primary_dpi() -> u32 {
+    enumerate_monitors()
         .into_iter()
         .find(|m| m.primary)
         .map(|m| m.dpi)
         .unwrap_or(96)
-        .max(96);
+        .max(96)
+}
+
+fn current_tray_icon_size() -> usize {
+    let primary_dpi = current_primary_dpi();
     // SAFETY: Uses live primary monitor DPI instead of frozen process-startup DPI
     // so tray icon sharpness adapts immediately across Surface <-> VR DPI switches.
     unsafe { GetSystemMetricsForDpi(SM_CXSMICON, primary_dpi) }.clamp(16, 64) as usize
@@ -1452,8 +1702,7 @@ fn snapshot_top_level_windows(monitor_rect: ScreenRect) -> HashMap<isize, Window
     collector.out
 }
 
-pub fn run() -> Result<()> {
-    enable_dark_mode_menus();
+pub fn run(open_settings_on_start: bool) -> Result<()> {
     let config = load_config();
     let class_name = wide(CONTROLLER_CLASS);
     let taskbar_msg_name = wide("TaskbarCreated");
@@ -1472,7 +1721,7 @@ pub fn run() -> Result<()> {
         let _ = RegisterClassW(&wc);
 
         let hwnd = CreateWindowExW(
-            Default::default(),
+            WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR::null(),
             WS_OVERLAPPED,
@@ -1490,6 +1739,10 @@ pub fn run() -> Result<()> {
         let state = Box::new(AppState::new(hwnd, config, taskbar_created_msg)?);
         let raw = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+        if open_settings_on_start {
+            (*raw).open_settings_window();
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1542,14 +1795,20 @@ unsafe extern "system" fn controller_wnd_proc(
             match app.mode {
                 Mode::Selecting(_) => app.cancel_selecting(),
                 Mode::Casting(_) => app.stop_casting("esc"),
-                Mode::Idle => app.set_esc_hotkey(false),
+                Mode::Idle => {
+                    app.cancel_pending_scan();
+                    app.set_esc_hotkey(false);
+                }
             }
             LRESULT(0)
         }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP => app.trigger_primary_action(),
+                WM_LBUTTONUP => match app.config.tray_click_action {
+                    TrayClickAction::ScanCode => app.trigger_primary_action(),
+                    TrayClickAction::OpenSettings => app.open_settings_window(),
+                },
                 WM_RBUTTONUP => app.show_tray_menu(),
                 _ => {}
             }
@@ -1608,12 +1867,8 @@ unsafe extern "system" fn controller_wnd_proc(
             app.try_apply_hotkey(HotkeySpec::default());
             LRESULT(0)
         }
-        WM_APP_SETTINGS_INSTALL_AUTOSTART => {
-            app.install_autostart();
-            LRESULT(0)
-        }
-        WM_APP_SETTINGS_UNINSTALL_AUTOSTART => {
-            app.uninstall_autostart();
+        WM_APP_SETTINGS_TOGGLE_AUTOSTART => {
+            app.toggle_autostart();
             LRESULT(0)
         }
         WM_APP_SETTINGS_RELAUNCH_ADMIN => {
@@ -1621,18 +1876,23 @@ unsafe extern "system" fn controller_wnd_proc(
             LRESULT(0)
         }
         WM_APP_SETTINGS_RESTORE_TOUCH => {
-            app.touch.force_restore_all();
-            app.settings_notice = Some((tr().notice_touch_restored.into(), false));
+            if app.elevated {
+                app.touch.force_restore_all();
+                app.settings_notice = Some((tr().notice_touch_restored.into(), false));
+            } else if run_self_elevated_and_wait("--restore-touch").is_ok() {
+                app.settings_notice = Some((tr().notice_touch_restored.into(), false));
+            } else {
+                app.settings_notice = Some((tr().notice_uac_cancelled.into(), true));
+            }
             app.refresh_settings_window();
             LRESULT(0)
         }
         WM_APP_SETTINGS_SET_LANGUAGE => {
-            let lang = match wparam.0 {
-                1 => LanguageSetting::En,
-                2 => LanguageSetting::ZhCn,
-                _ => LanguageSetting::Auto,
-            };
-            app.set_language(lang);
+            app.set_language(LanguageSetting::from_code(wparam.0));
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_SET_TRAY_ACTION => {
+            app.set_tray_click_action(TrayClickAction::from_code(wparam.0));
             LRESULT(0)
         }
         WM_APP_SETTINGS_OPEN_LOGS => {
@@ -1643,8 +1903,17 @@ unsafe extern "system" fn controller_wnd_proc(
             app.open_settings_window();
             LRESULT(0)
         }
+        WM_APP_SCAN_COMPLETE => {
+            app.finish_qr_scan(wparam.0);
+            LRESULT(0)
+        }
+        WM_APP_REQUEST_EXIT => {
+            log_info!("Received cross-process exit request; shutting down cleanly");
+            app.shutdown();
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
         WM_SETTINGCHANGE => {
-            enable_dark_mode_menus();
             app.refresh_tray_icons_if_needed();
             LRESULT(0)
         }

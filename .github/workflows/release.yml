@@ -54,10 +54,12 @@ jobs:
             slug: windows-x64
             target: x86_64-pc-windows-msvc
             expected_machine: '0x8664'
+            inno_arch: x64compatible
           - label: Windows ARM64
             slug: windows-arm64
             target: aarch64-pc-windows-msvc
             expected_machine: '0xAA64'
+            inno_arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -92,6 +94,48 @@ jobs:
           if ($machineHex -ne '${{ matrix.expected_machine }}') {
             throw "Unexpected PE machine: got $machineHex, expected ${{ matrix.expected_machine }}"
           }
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            )) {
+              if (Test-Path $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            Write-Host "Installing Inno Setup 6..."
+            choco install innosetup --no-progress -y
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found after install"
+          }
+
+          $cargoToml = Get-Content Cargo.toml -Raw
+          $version = if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { '0.1.0' }
+          $binAbs = (Resolve-Path "target/${{ matrix.target }}/release/vr-companion.exe").Path
+          $outAbs = (Resolve-Path "release-assets").Path
+
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DArchSlug=${{ matrix.slug }}" `
+            "/DArchMode=${{ matrix.inno_arch }}" `
+            "/DBinaryPath=$binAbs" `
+            "/DOutputDir=$outAbs" `
+            "installer/vr-companion.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $setupExe = Join-Path $outAbs "vr-companion-${{ matrix.slug }}-setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer not found: $setupExe"
+          }
+          Write-Host "Built installer: $setupExe ($((Get-Item $setupExe).Length) bytes)"
 
       - name: Upload platform artifacts
         uses: actions/upload-artifact@v4
@@ -151,7 +195,7 @@ jobs:
             SHORT_SHA="${GITHUB_SHA:0:7}"
             COMMIT_MSG="$(git log -1 --pretty=%s "${GITHUB_SHA}")"
             BUILT_AT="$(date -u '+%Y-%m-%d %H:%M UTC')"
-            NOTES="$(printf 'Rolling build from `main` (`%s`: %s).\n\nBuilt at %s.\n\n- **Windows x64**: `vr-companion-windows-x64.exe`\n- **Windows ARM64**: `vr-companion-windows-arm64.exe` (e.g. Surface Pro 11)\n- **Checksums**: `SHA256SUMS.txt`\n' "$SHORT_SHA" "$COMMIT_MSG" "$BUILT_AT")"
+            NOTES="$(printf 'Rolling build from `main` (`%s`: %s).\n\nBuilt at %s.\n\n- **Windows x64**: `vr-companion-windows-x64-setup.exe` (installer) / `vr-companion-windows-x64.exe` (portable)\n- **Windows ARM64**: `vr-companion-windows-arm64-setup.exe` (installer) / `vr-companion-windows-arm64.exe` (portable, e.g. Surface Pro 11)\n- **Checksums**: `SHA256SUMS.txt`\n' "$SHORT_SHA" "$COMMIT_MSG" "$BUILT_AT")"
 
             git tag -f latest "${GITHUB_SHA}"
             git push -f origin refs/tags/latest

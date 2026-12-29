@@ -3,7 +3,7 @@ name = "vr-companion"
 version = "0.1.0"
 edition = "2024"
 authors = ["Vilic Vane <id@wsh.earth>"]
-description = "Lightweight Windows tray utility for Surface/2-in-1 + VR/AR display glasses: auto-disable touchscreen when the internal panel is off and cast live-tracked screen QR codes to the internal screen."
+description = "Lightweight Windows tray utility for touchscreen laptops / 2-in-1s paired with VR/AR display glasses: auto-disable touchscreen when the internal panel is off and cast live-tracked screen codes to the internal screen."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/vilicvane/vr-companion"
@@ -14,7 +14,6 @@ categories = ["os::windows-apis"]
 [dependencies]
 anyhow = "1"
 qrcode = { version = "0.15", default-features = false }
-rqrr = "0.11"
 rxing = { version = "0.9", default-features = false, features = ["qrcode", "decoders", "multi_barcode_readers", "encoding_rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

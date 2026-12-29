@@ -1,10 +1,19 @@
 use crate::{
-    canvas::{Surface, paint_cast_qr_card, render_cast_surface},
+    canvas::{
+        Surface, paint_cast_image_card, paint_cast_qr_card, render_cast_image_surface,
+        render_cast_surface,
+    },
+    capture::CapturedBgra,
     display::ScreenRect,
     elevation::wide,
     overlay::{WM_APP_STOP_CAST, apply_capture_exclusion},
     qr::QrMatrix,
 };
+
+pub enum CastContent {
+    Qr(QrMatrix),
+    Image(CapturedBgra),
+}
 use anyhow::{Context, Result};
 use std::{mem::size_of, sync::Once};
 use windows::{
@@ -66,7 +75,7 @@ impl CastWindow {
     pub fn show(
         owner: HWND,
         rect: ScreenRect,
-        matrix: &QrMatrix,
+        content: &CastContent,
         target_qr_px: usize,
         click_to_dismiss: bool,
     ) -> Result<Self> {
@@ -99,7 +108,12 @@ impl CastWindow {
         // Exclude from capture in case fallback preview shares the source monitor.
         apply_capture_exclusion(hwnd);
 
-        let (surface, card_dirty) = render_cast_surface(width, height, matrix, target_qr_px);
+        let (surface, card_dirty) = match content {
+            CastContent::Qr(matrix) => render_cast_surface(width, height, matrix, target_qr_px),
+            CastContent::Image(image) => {
+                render_cast_image_surface(width, height, image, target_qr_px)
+            }
+        };
         let state = Box::new(CastWindowState {
             owner,
             click_to_dismiss,
@@ -127,7 +141,7 @@ impl CastWindow {
         Ok(Self { hwnd, target_qr_px })
     }
 
-    pub fn update_qr(&mut self, matrix: &QrMatrix) {
+    pub fn update_content(&mut self, content: &CastContent) {
         if self.hwnd.is_invalid() {
             return;
         }
@@ -139,12 +153,20 @@ impl CastWindow {
             let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut CastWindowState;
             if !ptr.is_null() {
                 let state = &mut *ptr;
-                let (next_card_dirty, redraw_rect) = paint_cast_qr_card(
-                    &mut state.surface,
-                    matrix,
-                    self.target_qr_px,
-                    Some(state.card_dirty),
-                );
+                let (next_card_dirty, redraw_rect) = match content {
+                    CastContent::Qr(matrix) => paint_cast_qr_card(
+                        &mut state.surface,
+                        matrix,
+                        self.target_qr_px,
+                        Some(state.card_dirty),
+                    ),
+                    CastContent::Image(image) => paint_cast_image_card(
+                        &mut state.surface,
+                        image,
+                        self.target_qr_px,
+                        Some(state.card_dirty),
+                    ),
+                };
                 state.card_dirty = next_card_dirty;
                 let dirty_win32 = redraw_rect.to_win32();
                 let _ = InvalidateRect(Some(self.hwnd), Some(&dirty_win32), false);

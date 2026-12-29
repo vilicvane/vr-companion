@@ -1,8 +1,9 @@
 use crate::{
     canvas::{
         OverlayQrItem, QR_BORDER_PAD_DIP, QrItemAnim, Rgba, Surface, build_selecting_backdrop,
-        copy_surface_rect, draw_selecting_qr_item, ease_out_cubic, qr_corner_button_center,
-        render_casting_border_frame, render_stop_badge, selecting_item_dirty_bounds, step_smooth,
+        copy_surface_rect, draw_selecting_items_layered, ease_out_cubic, expand_dirty_cluster,
+        hit_test_selecting_items, qr_corner_button_center, render_casting_border_frame,
+        render_stop_badge, selecting_item_dirty_bounds, step_smooth,
     },
     display::ScreenRect,
     elevation::wide,
@@ -296,6 +297,7 @@ struct SelectingState {
     surface: Surface,
     hovered: Option<usize>,
     pressed: Option<usize>,
+    prev_top: Option<usize>,
     pressed_outside: bool,
     notified: bool,
     started_at: Instant,
@@ -331,9 +333,17 @@ impl SelectingState {
     }
 
     fn redraw_all_initial(&mut self, hwnd: HWND) {
-        for (idx, item) in self.items.iter().enumerate() {
-            draw_selecting_qr_item(&mut self.surface, item, self.anims[idx], self.dpi_scale);
-        }
+        let all_indices: Vec<usize> = (0..self.items.len()).collect();
+        let top_idx = self.pressed.or(self.hovered);
+        self.prev_top = top_idx;
+        draw_selecting_items_layered(
+            &mut self.surface,
+            &self.items,
+            &self.anims,
+            &all_indices,
+            top_idx,
+            self.dpi_scale,
+        );
         let (alpha, done) = self.current_constant_alpha();
         self.appear_done = done;
         let _ = present_layered_surface_alpha(
@@ -354,7 +364,7 @@ impl SelectingState {
         self.appear_done = appear_done;
 
         let mut any_still_moving = !appear_done;
-        let mut pixels_dirty = false;
+        let mut dirty_seeds = Vec::new();
 
         for idx in 0..self.items.len() {
             let target_h = if self.hovered == Some(idx) { 1.0 } else { 0.0 };
@@ -371,18 +381,34 @@ impl SelectingState {
             if (self.anims[idx].hover_t - prev_h).abs() > 1e-4
                 || (self.anims[idx].press_t - prev_p).abs() > 1e-4
             {
-                copy_surface_rect(&mut self.surface, &self.backdrop, self.dirty_bounds[idx]);
-                draw_selecting_qr_item(
-                    &mut self.surface,
-                    &self.items[idx],
-                    self.anims[idx],
-                    self.dpi_scale,
-                );
-                pixels_dirty = true;
+                dirty_seeds.push(idx);
             }
         }
 
-        if pixels_dirty {
+        let top_idx = self.pressed.or(self.hovered);
+        if top_idx != self.prev_top {
+            if let Some(old) = self.prev_top {
+                dirty_seeds.push(old);
+            }
+            if let Some(new) = top_idx {
+                dirty_seeds.push(new);
+            }
+            self.prev_top = top_idx;
+        }
+
+        if !dirty_seeds.is_empty() {
+            let cluster = expand_dirty_cluster(&self.dirty_bounds, &dirty_seeds);
+            for &idx in &cluster {
+                copy_surface_rect(&mut self.surface, &self.backdrop, self.dirty_bounds[idx]);
+            }
+            draw_selecting_items_layered(
+                &mut self.surface,
+                &self.items,
+                &self.anims,
+                &cluster,
+                top_idx,
+                self.dpi_scale,
+            );
             let _ = present_layered_surface_alpha(
                 hwnd,
                 (self.monitor_rect.left, self.monitor_rect.top),
@@ -399,7 +425,7 @@ impl SelectingState {
     }
 
     fn hit_item(&self, x: i32, y: i32) -> Option<usize> {
-        self.items.iter().position(|item| item.hit_test(x, y))
+        hit_test_selecting_items(&self.items, x, y, self.hovered)
     }
 }
 
@@ -468,6 +494,7 @@ impl SelectingOverlay {
             surface,
             hovered: None,
             pressed: None,
+            prev_top: None,
             pressed_outside: false,
             notified: false,
             started_at: now,
@@ -1251,7 +1278,7 @@ fn present_layered_text_pill(
         ptr::write_bytes(bits.cast::<u8>(), 0, text_len);
 
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
-        let face = wide("Segoe UI");
+        let face = wide(crate::i18n::ui_font_name());
         let font = CreateFontW(
             -((15.0 * scale).round() as i32),
             0,

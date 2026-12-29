@@ -17,10 +17,60 @@ pub enum LanguageSetting {
     ZhCn,
 }
 
+impl LanguageSetting {
+    /// Ordered list of selectable language options shown in the Settings
+    /// language dropdown (append new locales here without changing UI layout).
+    pub const ALL: &'static [Self] = &[Self::Auto, Self::En, Self::ZhCn];
+
+    pub const fn to_code(self) -> usize {
+        match self {
+            Self::Auto => 0,
+            Self::En => 1,
+            Self::ZhCn => 2,
+        }
+    }
+
+    pub const fn from_code(code: usize) -> Self {
+        match code {
+            1 => Self::En,
+            2 => Self::ZhCn,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum TrayClickAction {
+    #[default]
+    #[serde(rename = "scan_code")]
+    ScanCode,
+    #[serde(rename = "open_settings")]
+    OpenSettings,
+}
+
+impl TrayClickAction {
+    pub const ALL: &'static [Self] = &[Self::ScanCode, Self::OpenSettings];
+
+    pub const fn to_code(self) -> usize {
+        match self {
+            Self::ScanCode => 0,
+            Self::OpenSettings => 1,
+        }
+    }
+
+    pub const fn from_code(code: usize) -> Self {
+        match code {
+            1 => Self::OpenSettings,
+            _ => Self::ScanCode,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
     pub language: LanguageSetting,
+    pub tray_click_action: TrayClickAction,
     pub auto_disable_touch: bool,
     pub hotkey: HotkeySpec,
     pub qr_poll_interval_ms: u32,
@@ -31,7 +81,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: LanguageSetting::Auto,
-            auto_disable_touch: true,
+            tray_click_action: TrayClickAction::ScanCode,
+            auto_disable_touch: false,
             hotkey: HotkeySpec::default(),
             qr_poll_interval_ms: 250,
             qr_miss_threshold: 4,

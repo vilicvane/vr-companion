@@ -16,6 +16,34 @@ pub struct CapturedGray {
     pub luma: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedBgra {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+}
+
+impl CapturedBgra {
+    pub fn to_gray(&self) -> CapturedGray {
+        let mut luma = Vec::with_capacity(self.width * self.height);
+        for px in self.bgra.as_chunks::<4>().0 {
+            let b = u32::from(px[0]);
+            let g = u32::from(px[1]);
+            let r = u32::from(px[2]);
+            luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        }
+        CapturedGray {
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            width: self.width,
+            height: self.height,
+            luma,
+        }
+    }
+}
+
 struct ScreenDc(HDC);
 
 impl Drop for ScreenDc {
@@ -55,10 +83,9 @@ impl Drop for OwnedBitmap {
     }
 }
 
-/// Captures a physical screen rectangle directly into a contiguous 8-bit
-/// grayscale buffer. Windows with `WDA_EXCLUDEFROMCAPTURE` (such as our own
-/// overlay) are automatically excluded by DWM while layered popups are captured.
-pub fn capture_rect_gray(rect: ScreenRect) -> Result<CapturedGray> {
+/// Captures a physical screen rectangle into a contiguous 32-bit BGRA buffer
+/// (alpha channel forced opaque `255` for clean display compositing).
+pub fn capture_rect_bgra(rect: ScreenRect) -> Result<CapturedBgra> {
     let width = rect.width();
     let height = rect.height();
     if width <= 0 || height <= 0 {
@@ -115,22 +142,26 @@ pub fn capture_rect_gray(rect: ScreenRect) -> Result<CapturedGray> {
         blt.context("BitBlt screen capture failed")?;
 
         let pixel_count = (width as usize) * (height as usize);
-        let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4);
-        let mut luma = Vec::with_capacity(pixel_count);
-
-        for px in bgra.as_chunks::<4>().0 {
-            let b = u32::from(px[0]);
-            let g = u32::from(px[1]);
-            let r = u32::from(px[2]);
-            luma.push(((77 * r + 150 * g + 29 * b) >> 8) as u8);
+        let raw = std::slice::from_raw_parts(bits.cast::<u8>(), pixel_count * 4);
+        let mut bgra = raw.to_vec();
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px[3] = 255;
         }
 
-        Ok(CapturedGray {
+        Ok(CapturedBgra {
             origin_x: rect.left,
             origin_y: rect.top,
             width: width as usize,
             height: height as usize,
-            luma,
+            bgra,
         })
     }
+}
+
+/// Captures a physical screen rectangle directly into a contiguous 8-bit
+/// grayscale buffer. Windows with `WDA_EXCLUDEFROMCAPTURE` (such as our own
+/// overlay) are automatically excluded by DWM while layered popups are captured.
+pub fn capture_rect_gray(rect: ScreenRect) -> Result<CapturedGray> {
+    let bgra = capture_rect_bgra(rect)?;
+    Ok(bgra.to_gray())
 }

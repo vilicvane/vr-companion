@@ -1,26 +1,29 @@
 use crate::{
     canvas::{Rgba, Surface, lerp_f32, lerp_rgba, step_smooth},
-    config::{HotkeySpec, LanguageSetting},
+    config::{HotkeySpec, LanguageSetting, TrayClickAction},
     display::{ScreenRect, pick_source_monitor},
     elevation::wide,
-    i18n::tr,
+    i18n::{
+        font_for_language_option, language_option_label, tr, tray_click_action_label, ui_font_name,
+    },
+    popup_menu::{PopupAlign, PopupEntry, PopupTheme, show_popup_menu},
 };
 use anyhow::{Context, Result};
 use std::{mem::size_of, sync::Once, time::Instant};
 use windows::{
     Win32::{
-        Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
-                CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DIB_RGB_COLORS, DT_CENTER,
-                DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-                DeleteDC, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET, FONT_CLIP_PRECISION,
-                FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, GetMonitorInfoW, HFONT,
-                HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-                PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor,
-                TRANSPARENT,
+                ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+                DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+                DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET,
+                FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+                GetMonitorInfoW, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode,
+                SetDIBitsToDevice, SetTextColor, TRANSPARENT,
             },
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -53,18 +56,18 @@ pub const WM_APP_SETTINGS_TOGGLE_TOUCH: u32 = WM_APP + 41;
 pub const WM_APP_SETTINGS_RECORDING: u32 = WM_APP + 42;
 pub const WM_APP_SETTINGS_APPLY_HOTKEY: u32 = WM_APP + 43;
 pub const WM_APP_SETTINGS_RESET_HOTKEY: u32 = WM_APP + 44;
-pub const WM_APP_SETTINGS_INSTALL_AUTOSTART: u32 = WM_APP + 45;
-pub const WM_APP_SETTINGS_UNINSTALL_AUTOSTART: u32 = WM_APP + 46;
+pub const WM_APP_SETTINGS_TOGGLE_AUTOSTART: u32 = WM_APP + 45;
 pub const WM_APP_SETTINGS_RELAUNCH_ADMIN: u32 = WM_APP + 47;
 pub const WM_APP_SETTINGS_RESTORE_TOUCH: u32 = WM_APP + 48;
 pub const WM_APP_SETTINGS_OPEN_LOGS: u32 = WM_APP + 49;
 pub const WM_APP_SETTINGS_SET_LANGUAGE: u32 = WM_APP + 51;
+pub const WM_APP_SETTINGS_SET_TRAY_ACTION: u32 = WM_APP + 52;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_SETTINGS_ANIM: usize = 1;
 const SETTINGS_CLASS: &str = "VRCompanionSettingsWindow";
 const LOGICAL_WIDTH: i32 = 496;
-const LOGICAL_HEIGHT: i32 = 468;
+const LOGICAL_HEIGHT: i32 = 544;
 
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
@@ -179,70 +182,67 @@ fn ensure_settings_class_registered() {
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchIndicator {
+    Active,
+    Neutral,
+    Warning,
+}
+
 #[derive(Debug, Clone)]
 pub struct SettingsSnapshot {
     pub language: LanguageSetting,
+    pub tray_click_action: TrayClickAction,
+    pub autostart_enabled: bool,
     pub hotkey_label: String,
     pub hotkey_registered: bool,
     pub auto_disable_touch: bool,
     pub elevated: bool,
-    pub installed: bool,
-    pub install_path_label: String,
     pub touch_status_label: String,
+    pub touch_indicator: TouchIndicator,
     pub notice: Option<(String, bool)>,
 }
 
-const CONTROL_COUNT: usize = 10;
+const CONTROL_COUNT: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlId {
     ToggleAutoTouch,
-    LangAuto,
-    LangEn,
-    LangZh,
+    RestoreTouch,
     RecordHotkey,
     ResetHotkey,
-    PrimaryInstallOrAdmin,
-    UninstallAutostart,
-    RestoreTouch,
+    TrayActionDropdown,
+    ToggleAutostart,
+    LanguageDropdown,
+    RelaunchAdmin,
     OpenLogs,
 }
 
 impl ControlId {
     const ALL: [Self; CONTROL_COUNT] = [
         Self::ToggleAutoTouch,
-        Self::LangAuto,
-        Self::LangEn,
-        Self::LangZh,
+        Self::RestoreTouch,
         Self::RecordHotkey,
         Self::ResetHotkey,
-        Self::PrimaryInstallOrAdmin,
-        Self::UninstallAutostart,
-        Self::RestoreTouch,
+        Self::TrayActionDropdown,
+        Self::ToggleAutostart,
+        Self::LanguageDropdown,
+        Self::RelaunchAdmin,
         Self::OpenLogs,
     ];
 
     const fn index(self) -> usize {
         match self {
             Self::ToggleAutoTouch => 0,
-            Self::LangAuto => 1,
-            Self::LangEn => 2,
-            Self::LangZh => 3,
-            Self::RecordHotkey => 4,
-            Self::ResetHotkey => 5,
-            Self::PrimaryInstallOrAdmin => 6,
-            Self::UninstallAutostart => 7,
-            Self::RestoreTouch => 8,
-            Self::OpenLogs => 9,
+            Self::RestoreTouch => 1,
+            Self::RecordHotkey => 2,
+            Self::ResetHotkey => 3,
+            Self::TrayActionDropdown => 4,
+            Self::ToggleAutostart => 5,
+            Self::LanguageDropdown => 6,
+            Self::RelaunchAdmin => 7,
+            Self::OpenLogs => 8,
         }
-    }
-}
-
-fn lang_slot(lang: LanguageSetting) -> f32 {
-    match lang {
-        LanguageSetting::Auto => 0.0,
-        LanguageSetting::En => 1.0,
-        LanguageSetting::ZhCn => 2.0,
     }
 }
 
@@ -262,10 +262,12 @@ struct SettingsState {
     pressed: Option<ControlId>,
     tracking_leave: bool,
     hit_regions: Vec<HitRegion>,
+    tray_dropdown_rect: ScreenRect,
+    lang_dropdown_rect: ScreenRect,
     hover_t: [f32; CONTROL_COUNT],
     press_t: [f32; CONTROL_COUNT],
     toggle_t: f32,
-    lang_pos: f32,
+    autostart_t: f32,
     record_t: f32,
     last_tick: Instant,
     anim_timer_active: bool,
@@ -349,7 +351,7 @@ impl SettingsWindow {
         } else {
             0.0
         };
-        let init_lang = lang_slot(snapshot.language);
+        let init_autostart = if snapshot.autostart_enabled { 1.0 } else { 0.0 };
         let state = Box::new(SettingsState {
             owner,
             dpi_scale: actual_dpi as f32 / 96.0,
@@ -360,10 +362,12 @@ impl SettingsWindow {
             pressed: None,
             tracking_leave: false,
             hit_regions: Vec::new(),
+            tray_dropdown_rect: ScreenRect::default(),
+            lang_dropdown_rect: ScreenRect::default(),
             hover_t: [0.0; CONTROL_COUNT],
             press_t: [0.0; CONTROL_COUNT],
             toggle_t: init_toggle,
-            lang_pos: init_lang,
+            autostart_t: init_autostart,
             record_t: 0.0,
             last_tick: Instant::now(),
             anim_timer_active: false,
@@ -376,6 +380,9 @@ impl SettingsWindow {
             let _ = SetForegroundWindow(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
+        // Re-assert icons right after ShowWindow so the Windows 11 taskbar button
+        // picks up the live embedded app.ico at the window's active DPI.
+        apply_window_icons_for_dpi(hwnd, actual_dpi);
 
         Ok(Self { hwnd })
     }
@@ -490,11 +497,15 @@ impl SettingsState {
         } else {
             0.0
         };
-        let target_lang = lang_slot(self.snapshot.language);
+        let target_autostart = if self.snapshot.autostart_enabled {
+            1.0
+        } else {
+            0.0
+        };
         let target_record = if self.recording { 1.0 } else { 0.0 };
 
         active |= step_smooth(&mut self.toggle_t, target_toggle, dt, 0.045);
-        active |= step_smooth(&mut self.lang_pos, target_lang, dt, 0.045);
+        active |= step_smooth(&mut self.autostart_t, target_autostart, dt, 0.045);
         active |= step_smooth(&mut self.record_t, target_record, dt, 0.040);
 
         unsafe {
@@ -589,40 +600,31 @@ impl SettingsState {
                     );
                 }
             }
-            ControlId::LangAuto | ControlId::LangEn | ControlId::LangZh => {
+            ControlId::TrayActionDropdown => {
                 self.set_recording(false, hwnd);
-                let code = match id {
-                    ControlId::LangAuto => 0usize,
-                    ControlId::LangEn => 1usize,
-                    ControlId::LangZh => 2usize,
-                    _ => 0usize,
-                };
+                self.open_tray_action_menu(hwnd);
+            }
+            ControlId::ToggleAutostart => {
+                self.set_recording(false, hwnd);
                 unsafe {
                     let _ = PostMessageW(
                         Some(self.owner),
-                        WM_APP_SETTINGS_SET_LANGUAGE,
-                        WPARAM(code),
+                        WM_APP_SETTINGS_TOGGLE_AUTOSTART,
+                        WPARAM(0),
                         LPARAM(0),
                     );
                 }
             }
-            ControlId::PrimaryInstallOrAdmin => {
+            ControlId::LanguageDropdown => {
                 self.set_recording(false, hwnd);
-                let msg = if !self.snapshot.installed {
-                    WM_APP_SETTINGS_INSTALL_AUTOSTART
-                } else {
-                    WM_APP_SETTINGS_RELAUNCH_ADMIN
-                };
-                unsafe {
-                    let _ = PostMessageW(Some(self.owner), msg, WPARAM(0), LPARAM(0));
-                }
+                self.open_language_menu(hwnd);
             }
-            ControlId::UninstallAutostart => {
+            ControlId::RelaunchAdmin => {
                 self.set_recording(false, hwnd);
                 unsafe {
                     let _ = PostMessageW(
                         Some(self.owner),
-                        WM_APP_SETTINGS_UNINSTALL_AUTOSTART,
+                        WM_APP_SETTINGS_RELAUNCH_ADMIN,
                         WPARAM(0),
                         LPARAM(0),
                     );
@@ -653,6 +655,91 @@ impl SettingsState {
         }
     }
 
+    fn open_tray_action_menu(&mut self, hwnd: HWND) {
+        let mut anchor = POINT {
+            x: self.tray_dropdown_rect.left,
+            y: self.tray_dropdown_rect.bottom + s(4.0, self.dpi_scale),
+        };
+        // SAFETY: Maps dropdown client-area bottom-left corner into screen space.
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut anchor);
+        }
+
+        let font_face = ui_font_name();
+        let items: Vec<PopupEntry> = TrayClickAction::ALL
+            .iter()
+            .map(|&action| PopupEntry::Item {
+                id: action.to_code() + 1,
+                label: tray_click_action_label(action).into(),
+                checked: self.snapshot.tray_click_action == action,
+                font_face,
+            })
+            .collect();
+
+        let dpi = (self.dpi_scale * 96.0).round() as u32;
+        if let Some(chosen_id) = show_popup_menu(
+            hwnd,
+            items,
+            (anchor.x, anchor.y),
+            PopupAlign::TopLeft,
+            dpi,
+            PopupTheme::CarbonDark,
+            160.0,
+        ) {
+            let code = chosen_id - 1;
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.owner),
+                    WM_APP_SETTINGS_SET_TRAY_ACTION,
+                    WPARAM(code),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    fn open_language_menu(&mut self, hwnd: HWND) {
+        let mut anchor = POINT {
+            x: self.lang_dropdown_rect.left,
+            y: self.lang_dropdown_rect.bottom + s(4.0, self.dpi_scale),
+        };
+        // SAFETY: Maps dropdown client-area bottom-left corner into screen space.
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut anchor);
+        }
+
+        let items: Vec<PopupEntry> = LanguageSetting::ALL
+            .iter()
+            .map(|&setting| PopupEntry::Item {
+                id: setting.to_code() + 1,
+                label: language_option_label(setting).into(),
+                checked: self.snapshot.language == setting,
+                font_face: font_for_language_option(setting),
+            })
+            .collect();
+
+        let dpi = (self.dpi_scale * 96.0).round() as u32;
+        if let Some(chosen_id) = show_popup_menu(
+            hwnd,
+            items,
+            (anchor.x, anchor.y),
+            PopupAlign::TopLeft,
+            dpi,
+            PopupTheme::CarbonDark,
+            160.0,
+        ) {
+            let code = chosen_id - 1;
+            unsafe {
+                let _ = PostMessageW(
+                    Some(self.owner),
+                    WM_APP_SETTINGS_SET_LANGUAGE,
+                    WPARAM(code),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     fn paint(&mut self, hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
         let mut crc = RECT::default();
@@ -665,7 +752,8 @@ impl SettingsState {
             let h = (crc.bottom - crc.top).max(1) as usize;
             let sc = self.dpi_scale;
 
-            // IBM Carbon Gray 100 neutral dark surface palette (zero blue cast)
+            // Thorough IBM Carbon Gray 100 (`g100`) monochrome dark palette
+            // (zero blue anywhere; Accent Green reserved strictly for semantic ON/active states).
             let mut surface = Surface::new(w, h);
             surface.clear(Rgba::new(22, 22, 22, 255)); // #161616 Carbon Gray 100
 
@@ -674,17 +762,33 @@ impl SettingsState {
 
             let pad = s(16.0, sc);
             let card_w = w as i32 - pad * 2;
-            let card_r = 8.0 * sc;
+            let card_r = 4.0 * sc; // Sharp Carbon geometry
             let card_bg = Rgba::new(38, 38, 38, 255); // #262626 Carbon Gray 90
             let card_border = Rgba::new(57, 57, 57, 255); // #393939 Carbon Gray 80
             let text_primary = rgb(244, 244, 244); // #F4F4F4 Carbon Gray 10
-            let text_muted = rgb(198, 198, 198); // #C6C6C6 Carbon Gray 30
-            let text_subtle = rgb(154, 154, 154); // #9A9A9A neutral detail
+            let text_muted = rgb(168, 168, 168); // #A8A8A8 Carbon Gray 40
+            let text_section = rgb(141, 141, 141); // #8D8D8D section overline
+            let gap = s(8.0, sc);
+            let sec_gap = s(14.0, sc);
+            let sec_label_h = s(16.0, sc);
+            let sec_label_gap = s(6.0, sc);
             let t = tr();
 
-            // --- Card 1: Hotkey ---
-            let c1_y = pad;
-            let c1_h = s(106.0, sc);
+            // =================================================================
+            // Section 1: Touchscreen Guard (Toggle + Live Status + Restore)
+            // =================================================================
+            let s1_label_y = s(14.0, sc);
+            text_ops.push(TextOp::left(
+                r(pad + s(2.0, sc), s1_label_y, card_w, sec_label_h),
+                t.section_touch.into(),
+                FontKind::Section,
+                text_section,
+            ));
+
+            let c1_y = s1_label_y + sec_label_h + sec_label_gap;
+            let c1_row1_h = s(60.0, sc);
+            let c1_row2_h = s(46.0, sc);
+            let c1_h = c1_row1_h + c1_row2_h;
             draw_card(
                 &mut surface,
                 pad,
@@ -696,12 +800,135 @@ impl SettingsState {
                 card_border,
             );
 
+            // Row 1: Auto-disable touch switch
+            let sw_w = s(38.0, sc);
+            let sw_h = s(20.0, sc);
+            let sw_x = pad + card_w - s(16.0, sc) - sw_w;
+            let sw_y = c1_y + (c1_row1_h - sw_h) / 2;
+            let sw_rc = r(sw_x, sw_y, sw_w, sw_h);
+            draw_toggle_switch(
+                &mut surface,
+                sw_rc,
+                self.toggle_t,
+                self.hover_t[ControlId::ToggleAutoTouch.index()],
+                sc,
+            );
+            self.hit_regions.push(HitRegion {
+                id: ControlId::ToggleAutoTouch,
+                rect: r(pad, c1_y, card_w, c1_row1_h),
+            });
+
             text_ops.push(TextOp::left(
                 r(
                     pad + s(16.0, sc),
-                    c1_y + s(12.0, sc),
+                    c1_y + s(10.0, sc),
+                    sw_x - pad - s(24.0, sc),
+                    s(20.0, sc),
+                ),
+                t.card_touch_title.into(),
+                FontKind::Heading,
+                text_primary,
+            ));
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c1_y + s(32.0, sc),
+                    sw_x - pad - s(24.0, sc),
+                    s(18.0, sc),
+                ),
+                t.card_touch_sub.into(),
+                FontKind::Sub,
+                text_muted,
+            ));
+
+            // Hairline divider
+            let c1_div_y = c1_y + c1_row1_h;
+            surface.fill_rect_opaque(
+                pad + s(16.0, sc),
+                c1_div_y,
+                pad + card_w - s(16.0, sc),
+                c1_div_y + 1,
+                card_border,
+            );
+
+            // Row 2: Live touchscreen status + inline Restore Touch action
+            let restore_w = s(96.0, sc);
+            let restore_h = s(28.0, sc);
+            let restore_x = pad + card_w - s(16.0, sc) - restore_w;
+            let restore_y = c1_div_y + (c1_row2_h - restore_h) / 2;
+            let restore_rc = r(restore_x, restore_y, restore_w, restore_h);
+            draw_button(
+                &mut surface,
+                restore_rc,
+                sc,
+                ButtonStyle::Secondary,
+                self.hover_t[ControlId::RestoreTouch.index()],
+                self.press_t[ControlId::RestoreTouch.index()],
+            );
+            text_ops.push(TextOp::center(
+                restore_rc,
+                t.btn_restore_touch.into(),
+                FontKind::Body,
+                text_primary,
+            ));
+            self.hit_regions.push(HitRegion {
+                id: ControlId::RestoreTouch,
+                rect: restore_rc,
+            });
+
+            let touch_dot_color = match self.snapshot.touch_indicator {
+                TouchIndicator::Active => Rgba::new(66, 190, 101, 255), // Carbon Green 40 (#42BE65)
+                TouchIndicator::Warning => Rgba::new(241, 194, 27, 255), // Carbon Yellow 30 (#F1C21B)
+                TouchIndicator::Neutral => Rgba::new(141, 141, 141, 255), // Carbon Gray 50 (#8D8D8D)
+            };
+            surface.fill_circle(
+                (pad + s(20.0, sc)) as f32,
+                (c1_div_y + c1_row2_h / 2) as f32,
+                3.5 * sc,
+                touch_dot_color,
+            );
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(32.0, sc),
+                    c1_div_y,
+                    restore_x - pad - s(40.0, sc),
+                    c1_row2_h,
+                ),
+                self.snapshot.touch_status_label.clone(),
+                FontKind::Sub,
+                text_muted,
+            ));
+
+            // =================================================================
+            // Section 2: Code Casting (QR & Mini Program Shortcut)
+            // =================================================================
+            let s2_label_y = c1_y + c1_h + sec_gap;
+            text_ops.push(TextOp::left(
+                r(pad + s(2.0, sc), s2_label_y, card_w, sec_label_h),
+                t.section_qr.into(),
+                FontKind::Section,
+                text_section,
+            ));
+
+            let c2_y = s2_label_y + sec_label_h + sec_label_gap;
+            let c2_h = s(98.0, sc);
+            draw_card(
+                &mut surface,
+                pad,
+                c2_y,
+                card_w,
+                c2_h,
+                card_r,
+                card_bg,
+                card_border,
+            );
+
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c2_y + s(11.0, sc),
                     card_w - s(32.0, sc),
-                    s(22.0, sc),
+                    s(20.0, sc),
                 ),
                 t.card_hotkey_title.into(),
                 FontKind::Heading,
@@ -710,7 +937,7 @@ impl SettingsState {
             text_ops.push(TextOp::left(
                 r(
                     pad + s(16.0, sc),
-                    c1_y + s(34.0, sc),
+                    c2_y + s(32.0, sc),
                     card_w - s(32.0, sc),
                     s(18.0, sc),
                 ),
@@ -719,11 +946,10 @@ impl SettingsState {
                 text_muted,
             ));
 
-            let btn_y = c1_y + s(60.0, sc);
-            let btn_h = s(32.0, sc);
-            let reset_w = s(78.0, sc);
+            let btn_y = c2_y + s(56.0, sc);
+            let btn_h = s(30.0, sc);
+            let reset_w = s(76.0, sc);
             let edit_w = s(88.0, sc);
-            let gap = s(8.0, sc);
             let reset_x = pad + card_w - s(16.0, sc) - reset_w;
             let edit_x = reset_x - gap - edit_w;
             let pill_x = pad + s(16.0, sc);
@@ -736,13 +962,13 @@ impl SettingsState {
                 Rgba::new(241, 194, 27, 255) // Carbon Yellow 30
             };
             let pill_bg = lerp_rgba(
-                Rgba::new(22, 22, 22, 255),
-                Rgba::new(22, 34, 58, 255),
+                Rgba::new(22, 22, 22, 255), // #161616 Carbon Gray 100
+                Rgba::new(25, 36, 29, 255), // subtle dark Carbon Green tint while recording
                 self.record_t,
             );
             let pill_border = lerp_rgba(
                 idle_pill_border,
-                Rgba::new(69, 137, 255, 255),
+                Rgba::new(66, 190, 101, 255), // Carbon Green 40 focus border
                 self.record_t,
             );
             let pill_text = if self.recording {
@@ -752,7 +978,7 @@ impl SettingsState {
             };
             let pill_fg = colorref_lerp(
                 Rgba::new(244, 244, 244, 255),
-                Rgba::new(166, 200, 255, 255),
+                Rgba::new(167, 240, 186, 255), // Carbon Green 20
                 self.record_t,
             );
             draw_card(
@@ -761,7 +987,7 @@ impl SettingsState {
                 pill_rc.top,
                 pill_rc.width(),
                 pill_rc.height(),
-                6.0 * sc,
+                4.0 * sc,
                 pill_bg,
                 pill_border,
             );
@@ -777,11 +1003,7 @@ impl SettingsState {
                 &mut surface,
                 edit_rc,
                 sc,
-                if self.recording {
-                    ButtonStyle::Secondary
-                } else {
-                    ButtonStyle::Primary
-                },
+                ButtonStyle::Secondary,
                 self.hover_t[ControlId::RecordHotkey.index()],
                 self.press_t[ControlId::RecordHotkey.index()],
             );
@@ -793,7 +1015,7 @@ impl SettingsState {
                     t.btn_change_hotkey.into()
                 },
                 FontKind::BodyMedium,
-                rgb(255, 255, 255),
+                text_primary,
             ));
             self.hit_regions.push(HitRegion {
                 id: ControlId::RecordHotkey,
@@ -820,189 +1042,23 @@ impl SettingsState {
                 rect: reset_rc,
             });
 
-            // --- Card 2: Preferences (Auto-Touch Toggle + Language) ---
-            let c2_y = c1_y + c1_h + s(12.0, sc);
-            let row1_h = s(66.0, sc);
-            let row2_h = s(62.0, sc);
-            let c2_h = row1_h + row2_h;
-            draw_card(
-                &mut surface,
-                pad,
-                c2_y,
-                card_w,
-                c2_h,
-                card_r,
-                card_bg,
-                card_border,
-            );
-
-            let sw_w = s(44.0, sc);
-            let sw_h = s(24.0, sc);
-            let sw_x = pad + card_w - s(16.0, sc) - sw_w;
-            let sw_y = c2_y + (row1_h - sw_h) / 2;
-            let sw_rc = r(sw_x, sw_y, sw_w, sw_h);
-            draw_toggle_switch(
-                &mut surface,
-                sw_rc,
-                self.toggle_t,
-                self.hover_t[ControlId::ToggleAutoTouch.index()],
-                sc,
-            );
-            self.hit_regions.push(HitRegion {
-                id: ControlId::ToggleAutoTouch,
-                rect: r(pad, c2_y, card_w, row1_h),
-            });
-
+            // =================================================================
+            // Section 3: General (Tray Click + Autostart + Language + Status)
+            // =================================================================
+            let s3_label_y = c2_y + c2_h + sec_gap;
             text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    c2_y + s(12.0, sc),
-                    sw_x - pad - s(24.0, sc),
-                    s(22.0, sc),
-                ),
-                t.card_touch_title.into(),
-                FontKind::Heading,
-                text_primary,
-            ));
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    c2_y + s(36.0, sc),
-                    sw_x - pad - s(24.0, sc),
-                    s(18.0, sc),
-                ),
-                t.card_touch_sub.into(),
-                FontKind::Sub,
-                text_muted,
+                r(pad + s(2.0, sc), s3_label_y, card_w, sec_label_h),
+                t.section_general.into(),
+                FontKind::Section,
+                text_section,
             ));
 
-            // Hairline divider between row 1 and row 2
-            let div_y = c2_y + row1_h;
-            surface.fill_rect_opaque(
-                pad + s(16.0, sc),
-                div_y,
-                pad + card_w - s(16.0, sc),
-                div_y + 1,
-                card_border,
-            );
-
-            // Row 2: Language segmented control with smoothly gliding active pill
-            let seg_w = s(196.0, sc);
-            let seg_h = s(30.0, sc);
-            let seg_x = pad + card_w - s(16.0, sc) - seg_w;
-            let seg_y = div_y + (row2_h - seg_h) / 2;
-            draw_card(
-                &mut surface,
-                seg_x,
-                seg_y,
-                seg_w,
-                seg_h,
-                6.0 * sc,
-                Rgba::new(22, 22, 22, 255), // #161616
-                Rgba::new(82, 82, 82, 255), // #525252
-            );
-
-            let seg_items = [
-                (ControlId::LangAuto, LanguageSetting::Auto, t.lang_auto),
-                (ControlId::LangEn, LanguageSetting::En, t.lang_en),
-                (ControlId::LangZh, LanguageSetting::ZhCn, t.lang_zh),
-            ];
-            let seg_pad = s(2.0, sc);
-            let inner_w = (seg_w - seg_pad * 2) as f32;
-            let slot_w = inner_w / 3.0;
-            let item_w = (seg_w - seg_pad * 2) / 3;
-
-            // Hover highlight behind unselected items
-            for (i, (cid, setting, _)) in seg_items.iter().enumerate() {
-                let ix = seg_x + seg_pad + (i as i32) * item_w;
-                let iw = if i == 2 {
-                    seg_x + seg_w - seg_pad - ix
-                } else {
-                    item_w
-                };
-                let irc = r(ix, seg_y + seg_pad, iw, seg_h - seg_pad * 2);
-                let ht = self.hover_t[cid.index()];
-                if self.snapshot.language != *setting && ht > 0.01 {
-                    let h_bg = Rgba::new(51, 51, 51, (ht * 255.0).round() as u8);
-                    surface.fill_rounded_rect(
-                        irc.left as f32,
-                        irc.top as f32,
-                        irc.right as f32,
-                        irc.bottom as f32,
-                        4.5 * sc,
-                        h_bg,
-                    );
-                }
-            }
-
-            // Sliding active Carbon Blue pill
-            let pill_l = (seg_x + seg_pad) as f32 + self.lang_pos * slot_w;
-            let pill_r = pill_l + slot_w;
-            surface.fill_rounded_rect(
-                pill_l,
-                (seg_y + seg_pad) as f32,
-                pill_r,
-                (seg_y + seg_h - seg_pad) as f32,
-                4.5 * sc,
-                Rgba::new(15, 98, 254, 255),
-            );
-
-            for (i, (cid, setting, label)) in seg_items.iter().enumerate() {
-                let ix = seg_x + seg_pad + (i as i32) * item_w;
-                let iw = if i == 2 {
-                    seg_x + seg_w - seg_pad - ix
-                } else {
-                    item_w
-                };
-                let irc = r(ix, seg_y + seg_pad, iw, seg_h - seg_pad * 2);
-                let proximity = (1.0 - (self.lang_pos - i as f32).abs()).clamp(0.0, 1.0);
-                let active = self.snapshot.language == *setting;
-                text_ops.push(TextOp::center(
-                    irc,
-                    (*label).into(),
-                    if active {
-                        FontKind::BodyMedium
-                    } else {
-                        FontKind::Sub
-                    },
-                    colorref_lerp(
-                        Rgba::new(198, 198, 198, 255),
-                        Rgba::new(255, 255, 255, 255),
-                        proximity,
-                    ),
-                ));
-                self.hit_regions.push(HitRegion {
-                    id: *cid,
-                    rect: irc,
-                });
-            }
-
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    div_y + s(11.0, sc),
-                    seg_x - pad - s(24.0, sc),
-                    s(22.0, sc),
-                ),
-                t.card_language_title.into(),
-                FontKind::Heading,
-                text_primary,
-            ));
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    div_y + s(34.0, sc),
-                    seg_x - pad - s(24.0, sc),
-                    s(18.0, sc),
-                ),
-                t.card_language_sub.into(),
-                FontKind::Sub,
-                text_muted,
-            ));
-
-            // --- Card 3: Installation & Privileges ---
-            let c3_y = c2_y + c2_h + s(12.0, sc);
-            let c3_h = s(152.0, sc);
+            let c3_y = s3_label_y + sec_label_h + sec_label_gap;
+            let c3_row1_h = s(56.0, sc);
+            let c3_row2_h = s(56.0, sc);
+            let c3_row3_h = s(56.0, sc);
+            let c3_row4_h = s(48.0, sc);
+            let c3_h = c3_row1_h + c3_row2_h + c3_row3_h + c3_row4_h;
             draw_card(
                 &mut surface,
                 pad,
@@ -1014,186 +1070,275 @@ impl SettingsState {
                 card_border,
             );
 
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    c3_y + s(12.0, sc),
-                    card_w - s(32.0, sc),
-                    s(22.0, sc),
-                ),
-                t.card_install_title.into(),
-                FontKind::Heading,
-                text_primary,
-            ));
-
-            let dot_color = if self.snapshot.elevated {
-                Rgba::new(28, 196, 102, 255) // #1CC466 balanced green
-            } else {
-                Rgba::new(241, 194, 27, 255) // Carbon Yellow 30
-            };
-            let dot_cx = (pad + s(21.0, sc)) as f32;
-            let dot_cy = (c3_y + s(45.0, sc)) as f32;
-            surface.fill_circle(dot_cx, dot_cy, 4.0 * sc, dot_color);
-
-            let perm_line = match (self.snapshot.elevated, self.snapshot.installed) {
-                (true, true) => t.perm_admin_installed,
-                (true, false) => t.perm_admin_portable,
-                (false, true) => t.perm_user_installed,
-                (false, false) => t.perm_user_portable,
-            };
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(32.0, sc),
-                    c3_y + s(36.0, sc),
-                    card_w - s(48.0, sc),
-                    s(18.0, sc),
-                ),
-                perm_line.into(),
-                FontKind::Sub,
-                text_primary,
-            ));
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    c3_y + s(57.0, sc),
-                    card_w - s(32.0, sc),
-                    s(18.0, sc),
-                ),
-                self.snapshot.install_path_label.clone(),
-                FontKind::Sub,
-                text_subtle,
-            ));
-            text_ops.push(TextOp::left(
-                r(
-                    pad + s(16.0, sc),
-                    c3_y + s(77.0, sc),
-                    card_w - s(32.0, sc),
-                    s(18.0, sc),
-                ),
-                self.snapshot.touch_status_label.clone(),
-                FontKind::Sub,
-                text_subtle,
-            ));
-
-            let act_y = c3_y + s(105.0, sc);
-            let act_h = s(32.0, sc);
-            let mut cur_x = pad + s(16.0, sc);
-
-            if !self.snapshot.installed || !self.snapshot.elevated {
-                let label = if !self.snapshot.installed {
-                    t.btn_install
-                } else {
-                    t.btn_relaunch_admin
-                };
-                let bw = s(152.0, sc);
-                let rc = r(cur_x, act_y, bw, act_h);
-                draw_button(
-                    &mut surface,
-                    rc,
-                    sc,
-                    ButtonStyle::Primary,
-                    self.hover_t[ControlId::PrimaryInstallOrAdmin.index()],
-                    self.press_t[ControlId::PrimaryInstallOrAdmin.index()],
-                );
-                text_ops.push(TextOp::center(
-                    rc,
-                    label.into(),
-                    FontKind::BodyMedium,
-                    rgb(255, 255, 255),
-                ));
-                self.hit_regions.push(HitRegion {
-                    id: ControlId::PrimaryInstallOrAdmin,
-                    rect: rc,
-                });
-                cur_x += bw + gap;
-            }
-
-            let restore_w = s(106.0, sc);
-            let restore_rc = r(cur_x, act_y, restore_w, act_h);
-            draw_button(
+            // Row 1: Tray icon left-click default action dropdown
+            let dd_w = s(160.0, sc);
+            let dd_h = s(30.0, sc);
+            let dd_x = pad + card_w - s(16.0, sc) - dd_w;
+            let tray_dd_y = c3_y + (c3_row1_h - dd_h) / 2;
+            let tray_dd_rc = r(dd_x, tray_dd_y, dd_w, dd_h);
+            self.tray_dropdown_rect = tray_dd_rc;
+            draw_dropdown(
                 &mut surface,
-                restore_rc,
+                tray_dd_rc,
                 sc,
-                ButtonStyle::Secondary,
-                self.hover_t[ControlId::RestoreTouch.index()],
-                self.press_t[ControlId::RestoreTouch.index()],
+                self.hover_t[ControlId::TrayActionDropdown.index()],
+                self.press_t[ControlId::TrayActionDropdown.index()],
             );
-            text_ops.push(TextOp::center(
-                restore_rc,
-                t.btn_restore_touch.into(),
+            text_ops.push(TextOp::left(
+                r(
+                    tray_dd_rc.left + s(11.0, sc),
+                    tray_dd_rc.top,
+                    tray_dd_rc.width() - s(32.0, sc),
+                    tray_dd_rc.height(),
+                ),
+                tray_click_action_label(self.snapshot.tray_click_action).into(),
                 FontKind::Body,
                 text_primary,
             ));
             self.hit_regions.push(HitRegion {
-                id: ControlId::RestoreTouch,
-                rect: restore_rc,
+                id: ControlId::TrayActionDropdown,
+                rect: tray_dd_rc,
             });
-
-            if self.snapshot.installed {
-                let bw = s(92.0, sc);
-                let ux = pad + card_w - s(16.0, sc) - bw;
-                let rc = r(ux, act_y, bw, act_h);
-                draw_button(
-                    &mut surface,
-                    rc,
-                    sc,
-                    ButtonStyle::Danger,
-                    self.hover_t[ControlId::UninstallAutostart.index()],
-                    self.press_t[ControlId::UninstallAutostart.index()],
-                );
-                text_ops.push(TextOp::center(
-                    rc,
-                    t.btn_uninstall.into(),
-                    FontKind::BodyMedium,
-                    rgb(255, 179, 184),
-                ));
-                self.hit_regions.push(HitRegion {
-                    id: ControlId::UninstallAutostart,
-                    rect: rc,
-                });
-            }
-
-            // --- Footer: status notice + right-aligned open logs link ---
-            let foot_y = c3_y + c3_h + s(10.0, sc);
-            let logs_w = s(128.0, sc);
-            let logs_rc = r(
-                pad + card_w - logs_w - s(4.0, sc),
-                foot_y,
-                logs_w,
-                s(22.0, sc),
-            );
-            text_ops.push(TextOp::right(
-                logs_rc,
-                t.link_open_logs.into(),
-                FontKind::Sub,
-                colorref_lerp(
-                    Rgba::new(154, 154, 154, 255),
-                    Rgba::new(120, 169, 255, 255),
-                    self.hover_t[ControlId::OpenLogs.index()],
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_y + s(9.0, sc),
+                    dd_x - pad - s(24.0, sc),
+                    s(20.0, sc),
                 ),
+                t.card_tray_click_title.into(),
+                FontKind::Heading,
+                text_primary,
+            ));
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_y + s(30.0, sc),
+                    dd_x - pad - s(24.0, sc),
+                    s(18.0, sc),
+                ),
+                t.card_tray_click_sub.into(),
+                FontKind::Sub,
+                text_muted,
+            ));
+
+            // Divider 1->2
+            let c3_div1_y = c3_y + c3_row1_h;
+            surface.fill_rect_opaque(
+                pad + s(16.0, sc),
+                c3_div1_y,
+                pad + card_w - s(16.0, sc),
+                c3_div1_y + 1,
+                card_border,
+            );
+
+            // Row 2: Start at sign-in toggle
+            let auto_sw_y = c3_div1_y + (c3_row2_h - sw_h) / 2;
+            let auto_sw_rc = r(sw_x, auto_sw_y, sw_w, sw_h);
+            draw_toggle_switch(
+                &mut surface,
+                auto_sw_rc,
+                self.autostart_t,
+                self.hover_t[ControlId::ToggleAutostart.index()],
+                sc,
+            );
+            self.hit_regions.push(HitRegion {
+                id: ControlId::ToggleAutostart,
+                rect: r(pad, c3_div1_y, card_w, c3_row2_h),
+            });
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_div1_y + s(9.0, sc),
+                    sw_x - pad - s(24.0, sc),
+                    s(20.0, sc),
+                ),
+                t.card_autostart_title.into(),
+                FontKind::Heading,
+                text_primary,
+            ));
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_div1_y + s(30.0, sc),
+                    sw_x - pad - s(24.0, sc),
+                    s(18.0, sc),
+                ),
+                t.card_autostart_sub.into(),
+                FontKind::Sub,
+                text_muted,
+            ));
+
+            // Divider 2->3
+            let c3_div2_y = c3_div1_y + c3_row2_h;
+            surface.fill_rect_opaque(
+                pad + s(16.0, sc),
+                c3_div2_y,
+                pad + card_w - s(16.0, sc),
+                c3_div2_y + 1,
+                card_border,
+            );
+
+            // Row 3: Language dropdown
+            let lang_dd_y = c3_div2_y + (c3_row3_h - dd_h) / 2;
+            let lang_dd_rc = r(dd_x, lang_dd_y, dd_w, dd_h);
+            self.lang_dropdown_rect = lang_dd_rc;
+            draw_dropdown(
+                &mut surface,
+                lang_dd_rc,
+                sc,
+                self.hover_t[ControlId::LanguageDropdown.index()],
+                self.press_t[ControlId::LanguageDropdown.index()],
+            );
+            text_ops.push(TextOp::left(
+                r(
+                    lang_dd_rc.left + s(11.0, sc),
+                    lang_dd_rc.top,
+                    lang_dd_rc.width() - s(32.0, sc),
+                    lang_dd_rc.height(),
+                ),
+                language_option_label(self.snapshot.language).into(),
+                FontKind::LanguageLabel,
+                text_primary,
+            ));
+            self.hit_regions.push(HitRegion {
+                id: ControlId::LanguageDropdown,
+                rect: lang_dd_rc,
+            });
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_div2_y + s(9.0, sc),
+                    dd_x - pad - s(24.0, sc),
+                    s(20.0, sc),
+                ),
+                t.card_language_title.into(),
+                FontKind::Heading,
+                text_primary,
+            ));
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(16.0, sc),
+                    c3_div2_y + s(30.0, sc),
+                    dd_x - pad - s(24.0, sc),
+                    s(18.0, sc),
+                ),
+                t.card_language_sub.into(),
+                FontKind::Sub,
+                text_muted,
+            ));
+
+            // Divider 3->4
+            let c3_div3_y = c3_div2_y + c3_row3_h;
+            surface.fill_rect_opaque(
+                pad + s(16.0, sc),
+                c3_div3_y,
+                pad + card_w - s(16.0, sc),
+                c3_div3_y + 1,
+                card_border,
+            );
+
+            // Row 4: Privilege status (or inline feedback notice) + right-aligned actions
+            let needs_admin = self.snapshot.auto_disable_touch && !self.snapshot.elevated;
+            let perm_dot_color = if let Some((_, is_error)) = &self.snapshot.notice {
+                if *is_error {
+                    Rgba::new(250, 77, 86, 255) // Carbon Red 50 (#FA4D56)
+                } else {
+                    Rgba::new(66, 190, 101, 255) // Carbon Green 40 (#42BE65)
+                }
+            } else if needs_admin {
+                Rgba::new(241, 194, 27, 255) // Carbon Yellow 30 (#F1C21B)
+            } else if self.snapshot.elevated {
+                Rgba::new(66, 190, 101, 255) // Carbon Green 40 (#42BE65)
+            } else {
+                Rgba::new(141, 141, 141, 255) // Carbon Gray 50 (#8D8D8D)
+            };
+            let perm_cy = c3_div3_y + c3_row4_h / 2;
+            surface.fill_circle(
+                (pad + s(20.0, sc)) as f32,
+                perm_cy as f32,
+                3.5 * sc,
+                perm_dot_color,
+            );
+
+            let act_h = s(28.0, sc);
+            let act_y = c3_div3_y + (c3_row4_h - act_h) / 2;
+            let logs_w = s(92.0, sc);
+            let logs_x = pad + card_w - s(16.0, sc) - logs_w;
+            let logs_rc = r(logs_x, act_y, logs_w, act_h);
+            draw_button(
+                &mut surface,
+                logs_rc,
+                sc,
+                ButtonStyle::Secondary,
+                self.hover_t[ControlId::OpenLogs.index()],
+                self.press_t[ControlId::OpenLogs.index()],
+            );
+            text_ops.push(TextOp::center(
+                logs_rc,
+                t.btn_open_logs.into(),
+                FontKind::Body,
+                text_primary,
             ));
             self.hit_regions.push(HitRegion {
                 id: ControlId::OpenLogs,
                 rect: logs_rc,
             });
 
-            if let Some((msg, is_error)) = &self.snapshot.notice {
-                text_ops.push(TextOp::left(
-                    r(
-                        pad + s(4.0, sc),
-                        foot_y,
-                        logs_rc.left - pad - s(12.0, sc),
-                        s(22.0, sc),
-                    ),
-                    msg.clone(),
-                    FontKind::Sub,
-                    if *is_error {
-                        rgb(255, 179, 184)
-                    } else {
-                        rgb(66, 214, 128)
-                    },
+            let mut status_right = logs_x - s(10.0, sc);
+            if needs_admin {
+                let bw = s(134.0, sc);
+                let bx = logs_x - gap - bw;
+                let rc = r(bx, act_y, bw, act_h);
+                draw_button(
+                    &mut surface,
+                    rc,
+                    sc,
+                    ButtonStyle::Primary,
+                    self.hover_t[ControlId::RelaunchAdmin.index()],
+                    self.press_t[ControlId::RelaunchAdmin.index()],
+                );
+                text_ops.push(TextOp::center(
+                    rc,
+                    t.btn_relaunch_admin.into(),
+                    FontKind::BodyMedium,
+                    rgb(22, 22, 22),
                 ));
+                self.hit_regions.push(HitRegion {
+                    id: ControlId::RelaunchAdmin,
+                    rect: rc,
+                });
+                status_right = bx - s(10.0, sc);
             }
+
+            let (status_text, status_color) = if let Some((msg, is_error)) = &self.snapshot.notice {
+                (
+                    msg.clone(),
+                    if *is_error {
+                        rgb(255, 131, 137) // Carbon Red 40
+                    } else {
+                        rgb(66, 190, 101) // Carbon Green 40
+                    },
+                )
+            } else {
+                let perm_line = if self.snapshot.elevated {
+                    t.perm_admin
+                } else {
+                    t.perm_standard
+                };
+                (perm_line.into(), text_muted)
+            };
+            text_ops.push(TextOp::left(
+                r(
+                    pad + s(32.0, sc),
+                    c3_div3_y,
+                    (status_right - pad - s(32.0, sc)).max(s(80.0, sc)),
+                    c3_row4_h,
+                ),
+                status_text,
+                FontKind::Sub,
+                status_color,
+            ));
 
             // Double-buffered composite: blit Surface + ClearType GDI text, then single BitBlt
             let mem_dc = CreateCompatibleDC(Some(hdc));
@@ -1227,18 +1372,24 @@ impl SettingsState {
                 DIB_RGB_COLORS,
             );
 
-            let f_heading = make_font(s(14.0, sc), FW_SEMIBOLD.0 as i32);
-            let f_body = make_font(s(13.0, sc), FW_NORMAL.0 as i32);
-            let f_body_med = make_font(s(13.0, sc), FW_MEDIUM.0 as i32);
-            let f_sub = make_font(s(12.0, sc), FW_NORMAL.0 as i32);
+            let ui_face = ui_font_name();
+            let lang_face = font_for_language_option(self.snapshot.language);
+            let f_section = make_font(ui_face, s(11.0, sc), FW_SEMIBOLD.0 as i32);
+            let f_heading = make_font(ui_face, s(14.0, sc), FW_SEMIBOLD.0 as i32);
+            let f_body = make_font(ui_face, s(13.0, sc), FW_NORMAL.0 as i32);
+            let f_body_med = make_font(ui_face, s(13.0, sc), FW_MEDIUM.0 as i32);
+            let f_sub = make_font(ui_face, s(12.0, sc), FW_NORMAL.0 as i32);
+            let f_lang = make_font(lang_face, s(13.0, sc), FW_NORMAL.0 as i32);
 
             let _ = SetBkMode(mem_dc, TRANSPARENT);
             for op in text_ops {
                 let font = match op.font {
+                    FontKind::Section => f_section,
                     FontKind::Heading => f_heading,
                     FontKind::Body => f_body,
                     FontKind::BodyMedium => f_body_med,
                     FontKind::Sub => f_sub,
+                    FontKind::LanguageLabel => f_lang,
                 };
                 let old_f = SelectObject(mem_dc, HGDIOBJ(font.0));
                 let _ = SetTextColor(mem_dc, op.color);
@@ -1251,9 +1402,6 @@ impl SettingsState {
                     TextAlign::Center => {
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
                     }
-                    TextAlign::Right => {
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX
-                    }
                 };
                 let _ = DrawTextW(mem_dc, &mut text_u16, &mut rc, flags);
                 let _ = SelectObject(mem_dc, old_f);
@@ -1261,10 +1409,12 @@ impl SettingsState {
 
             let _ = BitBlt(hdc, 0, 0, w as i32, h as i32, Some(mem_dc), 0, 0, SRCCOPY);
 
+            let _ = DeleteObject(HGDIOBJ(f_section.0));
             let _ = DeleteObject(HGDIOBJ(f_heading.0));
             let _ = DeleteObject(HGDIOBJ(f_body.0));
             let _ = DeleteObject(HGDIOBJ(f_body_med.0));
             let _ = DeleteObject(HGDIOBJ(f_sub.0));
+            let _ = DeleteObject(HGDIOBJ(f_lang.0));
             let _ = SelectObject(mem_dc, old_bmp);
             let _ = DeleteObject(HGDIOBJ(bmp.0));
             let _ = DeleteDC(mem_dc);
@@ -1275,17 +1425,18 @@ impl SettingsState {
 
 #[derive(Clone, Copy)]
 enum FontKind {
+    Section,
     Heading,
     Body,
     BodyMedium,
     Sub,
+    LanguageLabel,
 }
 
 #[derive(Clone, Copy)]
 enum TextAlign {
     Left,
     Center,
-    Right,
 }
 
 struct TextOp {
@@ -1316,23 +1467,12 @@ impl TextOp {
             align: TextAlign::Center,
         }
     }
-
-    fn right(rect: ScreenRect, text: String, font: FontKind, color: COLORREF) -> Self {
-        Self {
-            rect,
-            text,
-            font,
-            color,
-            align: TextAlign::Right,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
 enum ButtonStyle {
     Primary,
     Secondary,
-    Danger,
 }
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -1344,8 +1484,8 @@ fn colorref_lerp(a: Rgba, b: Rgba, t: f32) -> COLORREF {
     rgb(c.r, c.g, c.b)
 }
 
-unsafe fn make_font(px: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
+unsafe fn make_font(face_name: &str, px: i32, weight: i32) -> HFONT {
+    let face = wide(face_name);
     unsafe {
         CreateFontW(
             -px,
@@ -1396,6 +1536,59 @@ fn draw_card(
     );
 }
 
+fn draw_dropdown(surface: &mut Surface, rc: ScreenRect, scale: f32, hover_t: f32, press_t: f32) {
+    let bg = lerp_rgba(
+        lerp_rgba(
+            Rgba::new(22, 22, 22, 255),
+            Rgba::new(43, 43, 43, 255),
+            hover_t,
+        ),
+        Rgba::new(30, 30, 30, 255),
+        press_t,
+    );
+    let border = lerp_rgba(
+        Rgba::new(82, 82, 82, 255),
+        Rgba::new(141, 141, 141, 255),
+        hover_t.max(press_t),
+    );
+    draw_card(
+        surface,
+        rc.left,
+        rc.top,
+        rc.width(),
+        rc.height(),
+        4.0 * scale,
+        bg,
+        border,
+    );
+
+    let chev_cx = (rc.right - s(13.0, scale)) as f32;
+    let chev_cy = (rc.top + rc.bottom) as f32 * 0.5 + 0.5 * scale;
+    let chev_col = lerp_rgba(
+        Rgba::new(198, 198, 198, 255),
+        Rgba::new(244, 244, 244, 255),
+        hover_t,
+    );
+    let chev_arm = 3.5 * scale;
+    let chev_stroke = (1.35 * scale).max(1.2);
+    surface.draw_segment(
+        chev_cx - chev_arm,
+        chev_cy - chev_arm * 0.55,
+        chev_cx,
+        chev_cy + chev_arm * 0.55,
+        chev_stroke,
+        chev_col,
+    );
+    surface.draw_segment(
+        chev_cx,
+        chev_cy + chev_arm * 0.55,
+        chev_cx + chev_arm,
+        chev_cy - chev_arm * 0.55,
+        chev_stroke,
+        chev_col,
+    );
+}
+
 fn draw_button(
     surface: &mut Surface,
     rc: ScreenRect,
@@ -1406,31 +1599,28 @@ fn draw_button(
 ) {
     let (bg, border) = match style {
         ButtonStyle::Primary => {
+            // High-contrast Carbon monochrome primary CTA (zero blue)
             let h = lerp_rgba(
-                Rgba::new(15, 98, 254, 255), // Carbon Blue 60 (#0F62FE)
-                Rgba::new(3, 83, 233, 255),  // Carbon Blue 60 hover (#0353E9)
+                Rgba::new(244, 244, 244, 255), // #F4F4F4 Carbon Gray 10
+                Rgba::new(224, 224, 224, 255), // #E0E0E0 Carbon Gray 20
                 hover_t,
             );
-            let fill = lerp_rgba(h, Rgba::new(0, 45, 156, 255), press_t);
-            (fill, Rgba::new(120, 169, 255, 80))
+            let fill = lerp_rgba(h, Rgba::new(198, 198, 198, 255), press_t);
+            (fill, Rgba::new(244, 244, 244, 255))
         }
         ButtonStyle::Secondary => {
             let h = lerp_rgba(
                 Rgba::new(57, 57, 57, 255), // #393939 Carbon Gray 80
-                Rgba::new(71, 71, 71, 255),
+                Rgba::new(76, 76, 76, 255), // #4C4C4C Carbon Gray 70 hover
                 hover_t,
             );
-            let fill = lerp_rgba(h, Rgba::new(46, 46, 46, 255), press_t);
-            (fill, Rgba::new(82, 82, 82, 255))
-        }
-        ButtonStyle::Danger => {
-            let h = lerp_rgba(
-                Rgba::new(61, 26, 30, 255),
-                Rgba::new(117, 23, 33, 255),
+            let fill = lerp_rgba(h, Rgba::new(45, 45, 45, 255), press_t);
+            let b = lerp_rgba(
+                Rgba::new(82, 82, 82, 255),
+                Rgba::new(111, 111, 111, 255),
                 hover_t,
             );
-            let fill = lerp_rgba(h, Rgba::new(90, 18, 25, 255), press_t);
-            (fill, Rgba::new(162, 25, 31, 180))
+            (fill, b)
         }
     };
     draw_card(
@@ -1439,7 +1629,7 @@ fn draw_button(
         rc.top,
         rc.width(),
         rc.height(),
-        6.0 * scale,
+        4.0 * scale,
         bg,
         border,
     );
@@ -1448,13 +1638,13 @@ fn draw_button(
 fn draw_toggle_switch(surface: &mut Surface, rc: ScreenRect, on_t: f32, hover_t: f32, scale: f32) {
     let radius = rc.height() as f32 * 0.5;
     let off_col = lerp_rgba(
-        Rgba::new(82, 82, 82, 255),
-        Rgba::new(102, 102, 102, 255),
+        Rgba::new(82, 82, 82, 255),    // #525252 Carbon Gray 70
+        Rgba::new(111, 111, 111, 255), // #6F6F6F Carbon Gray 60
         hover_t,
     );
     let on_col = lerp_rgba(
-        Rgba::new(15, 98, 254, 255),
-        Rgba::new(3, 83, 233, 255),
+        Rgba::new(36, 161, 72, 255), // #24A148 Carbon Green 50
+        Rgba::new(43, 182, 86, 255), // balanced lighter green hover
         hover_t,
     );
     let track = lerp_rgba(off_col, on_col, on_t);
@@ -1468,10 +1658,10 @@ fn draw_toggle_switch(surface: &mut Surface, rc: ScreenRect, on_t: f32, hover_t:
         track,
     );
 
-    let thumb_r = radius - 3.5 * scale;
+    let thumb_r = radius - 3.0 * scale;
     let cy = rc.top as f32 + radius;
     let cx = lerp_f32(rc.left as f32 + radius, rc.right as f32 - radius, on_t);
-    surface.fill_circle(cx, cy, thumb_r.max(4.0), Rgba::new(255, 255, 255, 255));
+    surface.fill_circle(cx, cy, thumb_r.max(4.0), Rgba::new(244, 244, 244, 255));
 }
 
 unsafe extern "system" fn settings_wnd_proc(

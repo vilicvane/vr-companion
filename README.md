@@ -35,9 +35,9 @@ When using a Surface or touchscreen laptop with USB-C VR/AR display glasses (XRE
 - **Finger-touch only**: Targets strictly the HID finger touchscreen collection (`UsagePage = 0x0D`, `Usage = 0x04`) via SetupAPI / CfgMgr32 — leaving your **stylus/pen**, **touchpad**, and **keyboard** completely untouched.
 - **Fail-safe automatic recovery**: Keeps touch disabled during temporary QR casting, and automatically re-enables it when returning to the internal display, unplugging the glasses, exiting, signing out, or recovering from an unexpected shutdown (via persisted device IDs in `state.json`).
 
-### 2. Screen QR Code Detection & Internal-Screen Cast
+### 2. Screen QR & WeChat Mini Program Code Casting
 - **Instant trigger**: Left-click the tray icon or press the global hotkey (default **`Win+Shift+Q`**, customizable in Settings; falls back to `Ctrl+Alt+Q` if occupied).
-- **Robust dual-engine decoding**: Runs `rqrr` + `rxing` across multi-pass grayscale/contrast/upscale pipelines, reliably detecting dark-mode, low-contrast, dense, and logo-embedded QR codes.
+- **QR + Mini Program codes**: Runs `rqrr` + `rxing` for standard/dark/dense/animated QR codes (including 30 FPS adaptive burst sync and lossless binary passthrough) plus a pure-Rust detector for circular WeChat Mini Program codes (`葵花码`, cropped and scaled cleanly onto the internal display).
 - **Unobstructed selection overlay**: Highlights every detected QR code with a clean luminous cutout frame and a top-right circular Cast button so centered brand logos are never covered. Clicking Cast does **not** steal focus, keeping ephemeral browser/app QR popups open.
 - **Non-intrusive internal display wake**:
   - Temporarily enables the built-in screen via `SetDisplayConfig` without writing to Windows' display database (`SDC_SAVE_TO_DATABASE` omitted).
@@ -48,18 +48,18 @@ When using a Surface or touchscreen laptop with USB-C VR/AR display glasses (XRE
 ### 3. Native Windows 11 Craftsmanship
 - **Zero runtime overhead**: Pure Rust + Win32 (`x64` & `ARM64`), no WebView2 / Electron / .NET runtime, 0% idle CPU.
 - **Adaptive tray icon**: Per-Monitor V2 DPI-sharp frameless visor icon that adapts automatically to Windows 11 Dark/Light taskbars and lights up green whenever VR glasses mode is active.
-- **Built-in Settings & i18n**: IBM Carbon dark-themed Settings window with smooth animated controls, live hotkey recorder, English / 简体中文 UI (auto-detects OS language), manual touch restore, and quick log access.
-- **One-click UAC-free install & upgrade**: Installs to `%LOCALAPPDATA%\Programs\vr-companion\vr-companion.exe`, creates a Start Menu shortcut, and registers a battery-friendly elevated logon scheduled task (`VRCompanion`) so touchscreen toggling never prompts UAC again. Launching a newer downloaded `.exe` offers seamless in-place upgrade.
+- **Built-in Settings & i18n**: IBM Carbon dark-themed Settings window with smooth animated controls, live hotkey recorder, configurable tray icon left-click behavior, sign-in startup toggle, English / 简体中文 UI (auto-detects OS language), manual touch restore, and quick log access.
+- **Clean Windows installer & portable binary**: Official per-user Inno Setup installer (`*-setup.exe`, zero UAC required, native Settings → Apps uninstall) plus standalone portable `.exe`. Administrator privileges are only requested on demand when enabling **Touchscreen Guard** (automatically upgrading sign-in startup to a UAC-free logon scheduled task).
 
 ## Download & Installation
 
-1. Download the binary for your architecture from [**GitHub Releases**](https://github.com/vilicvane/vr-companion/releases):
-   - **`vr-companion-windows-x64.exe`** — Intel / AMD 64-bit PCs
-   - **`vr-companion-windows-arm64.exe`** — Snapdragon / ARM64 devices (e.g., Surface Pro 11)
-2. Double-click the downloaded `.exe`.
-   - On first run, VR Companion prompts to install itself to `%LOCALAPPDATA%\Programs\vr-companion` with a UAC-free elevated logon task (recommended, since disabling HID touchscreen devnodes requires Administrator privileges).
-   - You can also decline and run in portable mode (QR casting works without elevation; automatic touchscreen disabling requires Administrator privileges).
-3. To uninstall later, open **Settings → Uninstall** (or run `vr-companion.exe --uninstall-self`).
+1. Download the installer (or portable binary) for your architecture from [**GitHub Releases**](https://github.com/vilicvane/vr-companion/releases):
+   - **Windows x64**: `vr-companion-windows-x64-setup.exe` (or portable `vr-companion-windows-x64.exe`)
+   - **Windows ARM64** (e.g., Surface Pro 11): `vr-companion-windows-arm64-setup.exe` (or portable `vr-companion-windows-arm64.exe`)
+2. Run the installer (installs per-user with no UAC prompt) or launch the portable `.exe` directly.
+   - Code scanning & casting works immediately in standard mode.
+   - When you turn on **Disable touch when internal screen is off** (in Settings or the tray menu), VR Companion prompts once to restart as administrator (and upgrades sign-in startup to a UAC-free scheduled task if enabled).
+3. To uninstall, use Windows **Settings → Apps → VR Companion**.
 
 > **Note on Windows SmartScreen / Defender**: Release binaries are not yet Authenticode-signed. Windows Defender SmartScreen or antivirus heuristics may show a warning on first download/run; you can verify the binary against `SHA256SUMS.txt` on the release page or build from source below.
 
@@ -76,7 +76,7 @@ All user data lives under **`%LOCALAPPDATA%\vr-companion\`**:
 
 | File | Purpose |
 | --- | --- |
-| `config.json` | Language (`auto` / `en` / `zh-CN`), auto-disable touch toggle, global hotkey, QR sync polling interval (`qr_poll_interval_ms`, default `250`) and miss threshold (`qr_miss_threshold`, default `4`). |
+| `config.json` | Language (`auto` / `en` / `zh-CN`), tray left-click action (`scan_code` / `open_settings`), auto-disable touch toggle, global hotkey, QR sync polling interval (`qr_poll_interval_ms`, default `250`) and miss threshold (`qr_miss_threshold`, default `4`). |
 | `state.json` | Persisted HID touchscreen device instance IDs currently disabled by VR Companion for crash-safe recovery. |
 | `vr-companion.log` | Runtime diagnostics (also accessible via **Settings → Open Logs**). |
 
@@ -84,10 +84,12 @@ All user data lives under **`%LOCALAPPDATA%\vr-companion\`**:
 
 | Flag | Description |
 | --- | --- |
-| `--install-self` | Copy binary to `%LOCALAPPDATA%\Programs\vr-companion\vr-companion.exe`, create Start Menu shortcut, register the elevated `VRCompanion` logon scheduled task, and launch the installed copy. |
-| `--uninstall-self` | Restore touchscreen, remove the scheduled task and Start Menu shortcut, and delete the installed binary. |
+| `--enable-touch-guard` | Enable auto-disable touchscreen in `config.json`, upgrade sign-in startup to the elevated `VRCompanion` scheduled task if enabled, and replace any running instance. |
+| `--enable-autostart` / `--disable-autostart` | Register or remove sign-in startup for the current executable. |
+| `--cleanup` | Close any running instance, restore touchscreen, and remove startup entries (invoked automatically by the uninstaller). |
 | `--restore-touch` | Force-enable any HID touchscreen device previously disabled by VR Companion. |
 | `--replace` | Gracefully close an existing running instance and take over. |
+| `--open-settings` | Open the Settings window immediately on startup. |
 | `--allow-capture` | Skip `WDA_EXCLUDEFROMCAPTURE` on overlays/cast windows (and replace any running instance) so screen-recording software can record demos. |
 
 ## Build from Source

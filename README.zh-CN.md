@@ -35,9 +35,9 @@
 - **精准仅禁用手指触控**：通过 SetupAPI / CfgMgr32 仅停用 HID 手指触控屏集合（`UsagePage = 0x0D`、`Usage = 0x04`），**不影响触控笔、触控板与外接键盘**。
 - **安全自动恢复**：在临时唤醒内置屏投射二维码期间保持触控禁用；切回内置屏、拔下眼镜、退出程序、注销或发生异常中断后（通过 `state.json` 持久化设备 ID）均可自动恢复触控。
 
-### 2. 屏幕二维码识别与内置屏实时投射
+### 2. 屏幕二维码 / 微信小程序码识别与内置屏实时投射
 - **一键呼出**：左键点击托盘图标，或按下全局快捷键（默认 **`Win+Shift+Q`**，可在设置中自定义录制；若冲突则自动回退 `Ctrl+Alt+Q`）。
-- **双引擎多通道识别**：结合 `rqrr` + `rxing` 并执行多路灰度/反色/对比度/放大预处理，稳定识别深色模式、低对比度、高密度以及中心带 Logo 的微信/支付宝/浏览器二维码。
+- **二维码 + 微信小程序码（葵花码）**：结合 `rqrr` + `rxing` 识别各类标准/深色/高密度/高频动态刷新二维码（支持自适应 30 FPS 追踪与无损二进制透传），并内置纯 Rust 微信小程序码检测器，支持原图精准裁切转投。
 - **不遮挡二维码的选区交互**：为识别到的每个二维码叠加清晰高亮边框与右上角圆形投屏按钮，完全避开二维码中心图案；点击投屏**不抢占焦点**，避免浏览器或弹窗二维码因失焦而关闭。
 - **无感临时唤醒内置屏**：
   - 通过 `SetDisplayConfig` 临时启用内置屏幕，不写入系统显示拓扑数据库（不传递 `SDC_SAVE_TO_DATABASE`）。
@@ -48,18 +48,18 @@
 ### 3. 原生 Windows 11 体验
 - **极致轻量**：纯 Rust + Win32 原生实现（支持 `x64` 与 `ARM64`），无 WebView2 / Electron / 外部运行时，静默待机 0% CPU 占用。
 - **自适应托盘图标**：支持 Per-Monitor V2 DPI 实时锐利渲染与 Windows 11 深/浅色任务栏自动反色；进入 VR 眼镜模式时图标亮起绿色提示。
-- **原生设置面板与中英双语**：IBM Carbon 深色风格设置窗口，内置平滑状态过渡动效、可视化快捷键录制、中英文切换（默认跟随系统语言）、一键恢复触控与日志目录入口。
-- **一键免 UAC 安装与升级**：自动安装到固定目录 `%LOCALAPPDATA%\Programs\vr-companion\vr-companion.exe`，创建开始菜单快捷方式，并通过任务计划程序 2.0 COM 注册对电池友好的高权限登录自启任务（`VRCompanion`），后续开机自动免 UAC 弹窗运行。直接双击新版 `.exe` 即可一键覆盖升级。
+- **原生设置面板与中英双语**：IBM Carbon 深色风格设置窗口，内置平滑状态过渡动效、可视化快捷键录制、托盘左键默认行为、开机自启开关、中英文切换（默认跟随系统语言）、一键恢复触控与日志目录入口。
+- **标准 Windows 安装包与便携版并存**：提供用户级零 UAC 的 Inno Setup 安装包（`*-setup.exe`，支持系统「设置 → 应用」标准卸载）与单文件便携版；程序本身不干预安装路径，仅在手动开启「关屏自动禁用触控」时按需请求管理员权限（若已开启开机自启，将同步升级为免 UAC 计划任务）。
 
 ## 下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/vilicvane/vr-companion/releases) 下载对应架构的单文件程序：
-   - **`vr-companion-windows-x64.exe`** — 适用于 Intel / AMD 64 位设备
-   - **`vr-companion-windows-arm64.exe`** — 适用于 Snapdragon / ARM64 设备（如 Surface Pro 11）
-2. 双击运行下载的 `.exe`：
-   - 首次启动时会提示安装到 `%LOCALAPPDATA%\Programs\vr-companion` 并配置免 UAC 管理员自启（推荐安装，因为禁用/启用 HID 触控设备节点需要管理员权限）。
-   - 也可以选择暂不安装，以便携模式运行（二维码投屏无需管理员权限，自动禁触控需要管理员权限）。
-3. 如需卸载，在 **设置 → 卸载** 中点击确认即可（或执行 `vr-companion.exe --uninstall-self`）。
+1. 前往 [**GitHub Releases**](https://github.com/vilicvane/vr-companion/releases) 下载对应架构的安装包（或单文件便携版）：
+   - **Windows x64**：`vr-companion-windows-x64-setup.exe`（或便携版 `vr-companion-windows-x64.exe`）
+   - **Windows ARM64**（如 Surface Pro 11）：`vr-companion-windows-arm64-setup.exe`（或便携版 `vr-companion-windows-arm64.exe`）
+2. 运行安装包（默认用户级目录安装，无需管理员权限）或直接运行便携版 `.exe`：
+   - 扫码投屏功能无需管理员权限即可开箱即用。
+   - 当你在设置或托盘菜单中开启「关屏时自动禁用触控」时，程序才会请求管理员权限重启（若已开启开机自启，将同步升级为免 UAC 计划任务）。
+3. 如需卸载，直接在 Windows **设置 → 应用 → VR Companion** 中卸载即可。
 
 > **关于 Windows SmartScreen / Defender 提示**：当前发布的二进制文件尚未进行代码签名，首次下载或运行时可能触发 SmartScreen 或杀毒软件提示。你可以通过 Release 页面附带的 `SHA256SUMS.txt` 校验文件完整性，或按下方步骤自行从源码编译。
 
@@ -76,7 +76,7 @@
 
 | 文件 | 说明 |
 | --- | --- |
-| `config.json` | 语言设置（`auto` / `en` / `zh-CN`）、自动禁用触控开关、全局快捷键、二维码同步轮询间隔（`qr_poll_interval_ms`，默认 `250`）与消失判定次数（`qr_miss_threshold`，默认 `4`）。 |
+| `config.json` | 语言设置（`auto` / `en` / `zh-CN`）、点击托盘图标默认行为（`scan_code` / `open_settings`）、自动禁用触控开关、全局快捷键、二维码同步轮询间隔（`qr_poll_interval_ms`，默认 `250`）与消失判定次数（`qr_miss_threshold`，默认 `4`）。 |
 | `state.json` | 记录当前由 VR Companion 禁用的触控设备实例 ID，用于异常退出后的安全恢复。 |
 | `vr-companion.log` | 运行日志（也可直接在 **设置 → 打开日志** 中定位）。 |
 
@@ -84,10 +84,12 @@
 
 | 参数 | 说明 |
 | --- | --- |
-| `--install-self` | 复制程序到 `%LOCALAPPDATA%\Programs\vr-companion\vr-companion.exe`，创建开始菜单快捷方式，注册高权限登录任务 `VRCompanion` 并启动已安装版本。 |
-| `--uninstall-self` | 恢复触控屏，移除计划任务与开始菜单快捷方式，并清理已安装的程序文件。 |
+| `--enable-touch-guard` | 写入开启关屏禁触控配置，若已开启开机自启则同步升级为免 UAC 计划任务，并接管运行。 |
+| `--enable-autostart` / `--disable-autostart` | 为当前可执行文件注册或移除开机自启。 |
+| `--cleanup` | 关闭运行中的实例、恢复触控屏并清理自启项（由卸载程序自动调用）。 |
 | `--restore-touch` | 强制重新启用此前被 VR Companion 禁用的 HID 触控设备。 |
 | `--replace` | 优雅关闭正在运行的旧实例并接管运行。 |
+| `--open-settings` | 启动后立即打开设置窗口。 |
 | `--allow-capture` | 取消遮罩与投屏窗口的 `WDA_EXCLUDEFROMCAPTURE` 保护（并接管现有实例），方便使用 OBS / 截图工具等录屏软件录制演示视频。 |
 
 ## 从源码构建

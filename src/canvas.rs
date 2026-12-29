@@ -1,4 +1,4 @@
-use crate::{display::ScreenRect, qr::QrMatrix};
+use crate::{capture::CapturedBgra, display::ScreenRect, qr::QrMatrix};
 use anyhow::{Context, Result};
 use std::{mem::size_of, ptr};
 use windows::Win32::{
@@ -847,7 +847,21 @@ impl OverlayQrItem {
         }
     }
 
-    pub fn hit_test(&self, x: i32, y: i32) -> bool {
+    pub fn hit_button(&self, x: i32, y: i32) -> bool {
+        self.button_dist_sq(x, y) <= (self.button_radius + 5.0).powi(2)
+    }
+
+    pub fn button_dist_sq(&self, x: i32, y: i32) -> f32 {
+        let dx = x as f32 - self.button_center.0;
+        let dy = y as f32 - self.button_center.1;
+        dx * dx + dy * dy
+    }
+
+    pub fn hit_inner(&self, x: i32, y: i32) -> bool {
+        self.local_rect.contains(x, y)
+    }
+
+    pub fn hit_expanded(&self, x: i32, y: i32) -> bool {
         let pad = self.hit_pad;
         let expanded = ScreenRect {
             left: self.local_rect.left - pad,
@@ -855,10 +869,84 @@ impl OverlayQrItem {
             right: self.local_rect.right + pad,
             bottom: self.local_rect.bottom + pad,
         };
-        let dx = x as f32 - self.button_center.0;
-        let dy = y as f32 - self.button_center.1;
-        expanded.contains(x, y) || (dx * dx + dy * dy) <= (self.button_radius + 5.0).powi(2)
+        expanded.contains(x, y)
     }
+
+    fn body_center_dist_sq(&self, x: i32, y: i32) -> i64 {
+        let (cx, cy) = self.local_rect.center();
+        let dx = i64::from(x - cx);
+        let dy = i64::from(y - cy);
+        dx * dx + dy * dy
+    }
+}
+
+/// Prioritized hit-test for `SelectingOverlay` when detected codes overlap:
+/// 1. Circular Cast buttons (Z-Layer 2, strictly above every ring/frame).
+/// 2. Direct code interiors (`local_rect`).
+/// 3. Expanded ring/frame padding (`hit_pad`).
+///
+/// Within each tier, `preferred` (currently hovered item) wins when still hit
+/// to match its elevated visual Z-order and prevent cursor boundary flicker.
+pub fn hit_test_selecting_items(
+    items: &[OverlayQrItem],
+    x: i32,
+    y: i32,
+    preferred: Option<usize>,
+) -> Option<usize> {
+    if let Some(p) = preferred
+        && items.get(p).is_some_and(|item| item.hit_button(x, y))
+    {
+        return Some(p);
+    }
+
+    let mut best_btn: Option<(usize, f32)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if item.hit_button(x, y) {
+            let d = item.button_dist_sq(x, y);
+            if best_btn.is_none_or(|(_, bd)| d <= bd) {
+                best_btn = Some((idx, d));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_btn {
+        return Some(idx);
+    }
+
+    if let Some(p) = preferred
+        && items.get(p).is_some_and(|item| item.hit_inner(x, y))
+    {
+        return Some(p);
+    }
+
+    let mut best_inner: Option<(usize, i64)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if item.hit_inner(x, y) {
+            let d = item.body_center_dist_sq(x, y);
+            if best_inner.is_none_or(|(_, bd)| d < bd) {
+                best_inner = Some((idx, d));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_inner {
+        return Some(idx);
+    }
+
+    if let Some(p) = preferred
+        && items.get(p).is_some_and(|item| item.hit_expanded(x, y))
+    {
+        return Some(p);
+    }
+
+    let mut best_exp: Option<(usize, i64)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if item.hit_expanded(x, y) {
+            let d = item.body_center_dist_sq(x, y);
+            if best_exp.is_none_or(|(_, bd)| d < bd) {
+                best_exp = Some((idx, d));
+            }
+        }
+    }
+    best_exp.map(|(idx, _)| idx)
 }
 
 // Balanced flat saturated green palette (Hue ~146°, between cool emerald & lime; no gradients)
@@ -910,7 +998,7 @@ pub fn selecting_item_dirty_bounds(
 ) -> ScreenRect {
     let pad = (QR_BORDER_PAD_DIP * dpi_scale).round();
     let glow_pad = (18.0 * dpi_scale).ceil();
-    let btn_pad = item.button_radius * 1.15 + 12.0 * dpi_scale;
+    let btn_pad = item.button_radius * 1.15 + 14.0 * dpi_scale;
 
     let left = ((item.local_rect.left as f32 - pad - glow_pad)
         .min(item.button_center.0 - btn_pad)
@@ -953,9 +1041,43 @@ pub fn copy_surface_rect(dst: &mut Surface, src: &Surface, rect: ScreenRect) {
     }
 }
 
-/// Draws a single QR item's H1 luminous ring and flat circular H3 AirPlay Cast
-/// button with smooth continuous hover (`0..1`) and press (`0..1`) transitions.
-pub fn draw_selecting_qr_item(
+/// Computes the transitive closure of `dirty_bounds` intersecting any seed index.
+///
+/// Restoring every item in the closed cluster back to `backdrop` and redrawing
+/// all of them in Z-layered order guarantees bit-exact output with zero
+/// neighbor truncation and zero alpha double-blending, while avoiding full-screen
+/// redraws for unrelated distant codes.
+pub fn expand_dirty_cluster(dirty_bounds: &[ScreenRect], seeds: &[usize]) -> Vec<usize> {
+    let n = dirty_bounds.len();
+    let mut visited = vec![false; n];
+    let mut queue = Vec::with_capacity(seeds.len());
+
+    for &seed in seeds {
+        if seed < n && !visited[seed] {
+            visited[seed] = true;
+            queue.push(seed);
+        }
+    }
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let cur = queue[head];
+        head += 1;
+        let cur_rect = dirty_bounds[cur];
+        for (other, &other_rect) in dirty_bounds.iter().enumerate() {
+            if !visited[other] && cur_rect.intersects(other_rect) {
+                visited[other] = true;
+                queue.push(other);
+            }
+        }
+    }
+
+    queue.sort_unstable();
+    queue
+}
+
+/// Draws Z-Layer 1 for a single selecting item: its H1 luminous bloom and ring.
+pub fn draw_selecting_qr_ring(
     surface: &mut Surface,
     item: &OverlayQrItem,
     anim: QrItemAnim,
@@ -964,7 +1086,6 @@ pub fn draw_selecting_qr_item(
     let pad = (QR_BORDER_PAD_DIP * dpi_scale).round();
     let corner_r = QR_BORDER_RADIUS_DIP * dpi_scale;
     let ht = anim.hover_t.clamp(0.0, 1.0);
-    let pt = anim.press_t.clamp(0.0, 1.0);
 
     let x0 = item.local_rect.left as f32 - pad;
     let y0 = item.local_rect.top as f32 - pad;
@@ -1006,6 +1127,17 @@ pub fn draw_selecting_qr_item(
             ring_alpha,
         ),
     );
+}
+
+/// Draws Z-Layer 2 for a single selecting item: its top-right circular Cast button.
+pub fn draw_selecting_qr_button(
+    surface: &mut Surface,
+    item: &OverlayQrItem,
+    anim: QrItemAnim,
+    dpi_scale: f32,
+) {
+    let ht = anim.hover_t.clamp(0.0, 1.0);
+    let pt = anim.press_t.clamp(0.0, 1.0);
 
     // Top-right circular Cast button (flat colors smoothly cross-fading on hover/press)
     let (cx, cy) = item.button_center;
@@ -1043,6 +1175,40 @@ pub fn draw_selecting_qr_item(
     );
 }
 
+/// Draws the specified subset of selecting items in strict 2-pass Z order:
+/// 1. All luminous rings (with `top_idx` painted last among rings).
+/// 2. All circular Cast buttons (strictly above every ring, with `top_idx` last).
+pub fn draw_selecting_items_layered(
+    surface: &mut Surface,
+    items: &[OverlayQrItem],
+    anims: &[QrItemAnim],
+    indices: &[usize],
+    top_idx: Option<usize>,
+    dpi_scale: f32,
+) {
+    let mut top_present = false;
+    for &idx in indices {
+        if Some(idx) == top_idx {
+            top_present = true;
+            continue;
+        }
+        draw_selecting_qr_ring(surface, &items[idx], anims[idx], dpi_scale);
+    }
+    if top_present && let Some(top) = top_idx {
+        draw_selecting_qr_ring(surface, &items[top], anims[top], dpi_scale);
+    }
+
+    for &idx in indices {
+        if Some(idx) == top_idx {
+            continue;
+        }
+        draw_selecting_qr_button(surface, &items[idx], anims[idx], dpi_scale);
+    }
+    if top_present && let Some(top) = top_idx {
+        draw_selecting_qr_button(surface, &items[top], anims[top], dpi_scale);
+    }
+}
+
 /// Renders the full-screen QR selection overlay in a single pass (used by unit tests).
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn render_selecting_overlay(
@@ -1054,13 +1220,22 @@ pub fn render_selecting_overlay(
     dpi_scale: f32,
 ) -> Surface {
     let mut surface = build_selecting_backdrop(width, height, items, dpi_scale);
-    for (idx, item) in items.iter().enumerate() {
-        let anim = QrItemAnim {
+    let anims: Vec<QrItemAnim> = (0..items.len())
+        .map(|idx| QrItemAnim {
             hover_t: if hovered == Some(idx) { 1.0 } else { 0.0 },
             press_t: if pressed == Some(idx) { 1.0 } else { 0.0 },
-        };
-        draw_selecting_qr_item(&mut surface, item, anim, dpi_scale);
-    }
+        })
+        .collect();
+    let all_indices: Vec<usize> = (0..items.len()).collect();
+    let top_idx = pressed.or(hovered);
+    draw_selecting_items_layered(
+        &mut surface,
+        items,
+        &anims,
+        &all_indices,
+        top_idx,
+        dpi_scale,
+    );
     surface
 }
 
@@ -1220,6 +1395,206 @@ pub fn render_cast_surface(
     surface.clear(CAST_BG);
     let (card_dirty, _) = paint_cast_qr_card(&mut surface, matrix, target_qr_px, None);
     (surface, card_dirty)
+}
+
+/// Paints (or updates in-place) a captured visual code image (e.g. WeChat Mini
+/// Program code / 葵花码) onto a centered rounded card inside `surface` with
+/// crisp bilinear scaling and automatic light/dark card background matching.
+pub fn paint_cast_image_card(
+    surface: &mut Surface,
+    image: &CapturedBgra,
+    target_code_px: usize,
+    prev_dirty: Option<ScreenRect>,
+) -> (ScreenRect, ScreenRect) {
+    let width = surface.width;
+    let height = surface.height;
+    let min_dim = width.min(height);
+    let max_card = ((min_dim as f32) * 0.72).floor() as usize;
+    let max_code_px = ((max_card as f32) * 0.84).floor() as usize;
+    let desired_side = target_code_px.clamp(120, max_code_px.max(120));
+
+    let src_w = image.width.max(1);
+    let src_h = image.height.max(1);
+    let max_src = src_w.max(src_h) as f32;
+    let dst_w = ((src_w as f32 / max_src) * desired_side as f32)
+        .round()
+        .clamp(64.0, max_code_px.max(64) as f32) as usize;
+    let dst_h = ((src_h as f32 / max_src) * desired_side as f32)
+        .round()
+        .clamp(64.0, max_code_px.max(64) as f32) as usize;
+
+    let pad = ((dst_w.max(dst_h) as f32) * 0.075)
+        .round()
+        .clamp(12.0, 28.0) as usize;
+    let card_w = (dst_w + pad * 2).min(width.saturating_sub(16));
+    let card_h = (dst_h + pad * 2).min(height.saturating_sub(16));
+    let card_x = (width.saturating_sub(card_w)) / 2;
+    let card_y = (height.saturating_sub(card_h)) / 2;
+    let radius = ((card_w.min(card_h) as f32) * 0.055).clamp(12.0, 24.0);
+
+    let new_dirty = ScreenRect {
+        left: (card_x as i32 - 8).max(0),
+        top: (card_y as i32 - 5).max(0),
+        right: ((card_x + card_w) as i32 + 8).min(width as i32),
+        bottom: ((card_y + card_h) as i32 + 12).min(height as i32),
+    };
+    let redraw_rect = match prev_dirty {
+        Some(prev) => prev.union(new_dirty),
+        None => new_dirty,
+    };
+
+    if prev_dirty.is_some() {
+        surface.fill_rect_opaque(
+            redraw_rect.left,
+            redraw_rect.top,
+            redraw_rect.right,
+            redraw_rect.bottom,
+            CAST_BG,
+        );
+    }
+
+    // Match card fill to the cropped code's outer corners so light codes sit on
+    // a clean white card while dark-mode inverted codes blend without a harsh seam.
+    let card_fill = sample_crop_corner_bg(image);
+
+    surface.fill_rounded_rect(
+        card_x as f32 - 6.0,
+        card_y as f32 - 3.0,
+        (card_x + card_w) as f32 + 6.0,
+        (card_y + card_h) as f32 + 10.0,
+        radius + 5.0,
+        Rgba::new(0, 0, 0, 110),
+    );
+    surface.fill_rounded_rect(
+        card_x as f32,
+        card_y as f32,
+        (card_x + card_w) as f32,
+        (card_y + card_h) as f32,
+        radius,
+        card_fill,
+    );
+
+    let img_x0 = (width.saturating_sub(dst_w)) / 2;
+    let img_y0 = (height.saturating_sub(dst_h)) / 2;
+    blit_bgra_bilinear(surface, image, img_x0, img_y0, dst_w, dst_h);
+
+    (new_dirty, redraw_rect)
+}
+
+pub fn render_cast_image_surface(
+    width: usize,
+    height: usize,
+    image: &CapturedBgra,
+    target_code_px: usize,
+) -> (Surface, ScreenRect) {
+    let mut surface = Surface::new(width, height);
+    surface.clear(CAST_BG);
+    let (card_dirty, _) = paint_cast_image_card(&mut surface, image, target_code_px, None);
+    (surface, card_dirty)
+}
+
+fn sample_crop_corner_bg(image: &CapturedBgra) -> Rgba {
+    if image.width == 0 || image.height == 0 || image.bgra.len() < image.width * image.height * 4 {
+        return Rgba::new(255, 255, 255, 255);
+    }
+    let w = image.width;
+    let h = image.height;
+    let inset = (w.min(h) / 40).min(4);
+    let coords = [
+        (inset, inset),
+        (w - 1 - inset, inset),
+        (inset, h - 1 - inset),
+        (w - 1 - inset, h - 1 - inset),
+    ];
+    let mut sum_r = 0u32;
+    let mut sum_g = 0u32;
+    let mut sum_b = 0u32;
+    for (x, y) in coords {
+        let idx = (y * w + x) * 4;
+        sum_b += u32::from(image.bgra[idx]);
+        sum_g += u32::from(image.bgra[idx + 1]);
+        sum_r += u32::from(image.bgra[idx + 2]);
+    }
+    let r = (sum_r / 4) as u8;
+    let g = (sum_g / 4) as u8;
+    let b = (sum_b / 4) as u8;
+    let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8;
+    if luma >= 195 {
+        Rgba::new(255, 255, 255, 255)
+    } else {
+        Rgba::new(r, g, b, 255)
+    }
+}
+
+fn blit_bgra_bilinear(
+    surface: &mut Surface,
+    src: &CapturedBgra,
+    dst_x0: usize,
+    dst_y0: usize,
+    dst_w: usize,
+    dst_h: usize,
+) {
+    if src.width == 0
+        || src.height == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src.bgra.len() < src.width * src.height * 4
+    {
+        return;
+    }
+
+    let sw = src.width as f32;
+    let sh = src.height as f32;
+    let max_sx = src.width - 1;
+    let max_sy = src.height - 1;
+
+    for dy in 0..dst_h {
+        let out_y = dst_y0 + dy;
+        if out_y >= surface.height {
+            break;
+        }
+        let fy = (((dy as f32 + 0.5) * sh / dst_h as f32) - 0.5).clamp(0.0, max_sy as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(max_sy);
+        let wy = fy - y0 as f32;
+        let inv_wy = 1.0 - wy;
+
+        let row0 = y0 * src.width;
+        let row1 = y1 * src.width;
+        let dst_row = out_y * surface.width;
+
+        for dx in 0..dst_w {
+            let out_x = dst_x0 + dx;
+            if out_x >= surface.width {
+                break;
+            }
+            let fx = (((dx as f32 + 0.5) * sw / dst_w as f32) - 0.5).clamp(0.0, max_sx as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(max_sx);
+            let wx = fx - x0 as f32;
+            let inv_wx = 1.0 - wx;
+
+            let i00 = (row0 + x0) * 4;
+            let i10 = (row0 + x1) * 4;
+            let i01 = (row1 + x0) * 4;
+            let i11 = (row1 + x1) * 4;
+
+            let w00 = inv_wx * inv_wy;
+            let w10 = wx * inv_wy;
+            let w01 = inv_wx * wy;
+            let w11 = wx * wy;
+
+            let out = (dst_row + out_x) * 4;
+            for c in 0..3 {
+                let v = f32::from(src.bgra[i00 + c]) * w00
+                    + f32::from(src.bgra[i10 + c]) * w10
+                    + f32::from(src.bgra[i01 + c]) * w01
+                    + f32::from(src.bgra[i11 + c]) * w11;
+                surface.bgra[out + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
+            surface.bgra[out + 3] = 255;
+        }
+    }
 }
 
 /// Renders the A1 "Orbiting Comet Sweep" animated border around an actively
@@ -1718,5 +2093,89 @@ mod tests {
         let (_, _) = paint_cast_qr_card(&mut incremental, &dense, 320, Some(dirty));
         let (fresh_dense, _) = render_cast_surface(960, 640, &dense, 320);
         assert_eq!(incremental.bgra, fresh_dense.bgra);
+    }
+
+    #[test]
+    fn overlapping_selecting_items_keep_buttons_above_rings_and_match_full_redraw() {
+        let monitor = ScreenRect {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        // Item 1's left ring (left=288) cuts right across Item 0's top-right Cast button (~289, 170).
+        // Item 2 overlaps Item 1 so transitive cluster closure covers all 3.
+        let rects = [
+            ScreenRect {
+                left: 120,
+                top: 180,
+                right: 280,
+                bottom: 340,
+            },
+            ScreenRect {
+                left: 300,
+                top: 140,
+                right: 460,
+                bottom: 300,
+            },
+            ScreenRect {
+                left: 480,
+                top: 160,
+                right: 640,
+                bottom: 320,
+            },
+        ];
+        let dpi_scale = 1.0;
+        let items: Vec<OverlayQrItem> = rects
+            .iter()
+            .map(|&r| OverlayQrItem::from_screen_rect(r, monitor, dpi_scale))
+            .collect();
+        let dirty_bounds: Vec<ScreenRect> = items
+            .iter()
+            .map(|it| selecting_item_dirty_bounds(it, 800, 600, dpi_scale))
+            .collect();
+
+        // 1. Z-order: Item 1's ring must NOT paint bright green over Item 0's Cast button disc.
+        let idle = render_selecting_overlay(800, 600, &items, None, None, dpi_scale);
+        let probe_x = (items[0].button_center.0 - 1.0).round() as usize;
+        let probe_y = (items[0].button_center.1 - 10.0).round() as usize;
+        let px = &idle.bgra[(probe_y * 800 + probe_x) * 4..(probe_y * 800 + probe_x) * 4 + 4];
+        assert!(
+            px[1] < 80,
+            "neighbor green ring leaked over Cast button disc: bgra={px:?}"
+        );
+
+        // 2. Hit-test priority: clicking Item 0's visible Cast button wins over Item 1's frame.
+        let bx = items[0].button_center.0.round() as i32;
+        let by = items[0].button_center.1.round() as i32;
+        assert_eq!(hit_test_selecting_items(&items, bx, by, None), Some(0));
+
+        // 3. Incremental hover redraw on Item 0 matches full fresh render bit-for-bit
+        // (proving zero neighbor truncation and zero double-blending).
+        let backdrop = build_selecting_backdrop(800, 600, &items, dpi_scale);
+        let mut incremental = Surface {
+            width: 800,
+            height: 600,
+            bgra: idle.bgra.clone(),
+        };
+        let mut anims = vec![QrItemAnim::default(); items.len()];
+        anims[0].hover_t = 1.0;
+
+        let cluster = expand_dirty_cluster(&dirty_bounds, &[0]);
+        assert_eq!(cluster, vec![0, 1, 2]);
+        for &idx in &cluster {
+            copy_surface_rect(&mut incremental, &backdrop, dirty_bounds[idx]);
+        }
+        draw_selecting_items_layered(
+            &mut incremental,
+            &items,
+            &anims,
+            &cluster,
+            Some(0),
+            dpi_scale,
+        );
+
+        let fresh = render_selecting_overlay(800, 600, &items, Some(0), None, dpi_scale);
+        assert_eq!(incremental.bgra, fresh.bgra);
     }
 }
